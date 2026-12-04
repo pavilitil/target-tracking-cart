@@ -1,807 +1,828 @@
-/**
- * Target Tracking Assistant Cart — Smartphone Web UI Client
- * Handles:
- *   - 10 Hz Telemetry Polling (/api/telemetry)
- *   - Mode Switching (AUTO AI / MANUAL / STOP)
- *   - Multi-touch Virtual Joystick & D-Pad for MANUAL mode
- *   - Interactive Demo Testbench controls
- */
+/* Target Tracking Assistant Cart — Nov 30 3-Tab Web UI Controller */
 
+let activeTab = "control";
 let currentMode = "STOP";
-let joyActive = false;
-let joyX = 0.0;
-let joyY = 0.0;
-let manualHeartbeatTimer = null;
-let lastManualSendMs = 0;
-let manualReqInFlight = false;
-let isPollingTelemetry = false;
-
-// Demo state flags
-let demoAutoMotion = true;
-let demoPersonVisible = true;
-let targetColorLocked = false;
-let pidInputsInitialized = false;
-let demoSliderTimer = null;
-
-// HTTP-safe Web Audio API alarm + best-effort WakeLock & Vibration
-let audioMuted = false;
+let manualStyle = "joystick";
+let manualMaxPwm = 255;
+let videoPaused = false;
+let audioEnabled = false;
 let audioCtx = null;
-let wakeLockSentinel = null;
-let lastAlertKey = "";
+let targetLocked = false;
+let sensorBypass = false;
+let settingsHydrated = false;
+let lastAlertState = "";
+let lastOperatorListSig = "";
+let diagLogsText = "";
 
+// Keyboard & Manual vector state
+const pressedKeys = new Set();
+let dpadVector = { x: 0, y: 0, active: false };
+let joyVector = { x: 0, y: 0, active: false };
+let manualSendTimer = null;
+
+// ---------------- AUDIO ALERTS ----------------
 function unlockAudioContext() {
-  try {
+  if (!audioCtx) {
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtor) return null;
-    if (!audioCtx) {
-      audioCtx = new AudioCtor();
-    }
-    if (audioCtx.state === "suspended") {
-      audioCtx.resume().catch(() => {});
-    }
-    return audioCtx;
-  } catch (_) {
-    return null;
+    if (AudioCtor) audioCtx = new AudioCtor();
   }
+  if (audioCtx && audioCtx.state === "suspended") {
+    audioCtx.resume().catch(() => {});
+  }
+  return audioCtx;
 }
 
-function playTone(freqHz, durationMs, delayMs = 0, type = "sine") {
-  if (audioMuted) return;
+function playBeep(freq = 640, dur = 0.12) {
+  if (!audioEnabled) return;
   try {
     const ctx = unlockAudioContext();
-    if (!ctx || ctx.state === "suspended") return;
-    const startAt = ctx.currentTime + delayMs / 1000.0;
+    if (!ctx) return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freqHz, startAt);
-    gain.gain.setValueAtTime(0.08, startAt);
-    gain.gain.exponentialRampToValueAtTime(0.001, startAt + durationMs / 1000.0);
+    osc.type = "sine";
+    osc.frequency.value = freq;
+    gain.gain.value = 0.08;
     osc.connect(gain);
     gain.connect(ctx.destination);
-    osc.start(startAt);
-    osc.stop(startAt + durationMs / 1000.0 + 0.02);
+    osc.start();
+    osc.stop(ctx.currentTime + dur);
   } catch (_) {}
-}
-
-function triggerOperatorAlert(kind) {
-  if (kind === "danger") {
-    playTone(880, 120, 0, "square");
-    playTone(880, 140, 160, "square");
-    try {
-      if (navigator.vibrate) navigator.vibrate([180, 90, 180]);
-    } catch (_) {}
-  } else if (kind === "lost") {
-    playTone(540, 110, 0, "triangle");
-    playTone(380, 160, 130, "triangle");
-    try {
-      if (navigator.vibrate) navigator.vibrate(120);
-    } catch (_) {}
-  }
 }
 
 function toggleAudioAlarm() {
-  audioMuted = !audioMuted;
-  if (!audioMuted) {
-    unlockAudioContext();
-    playTone(660, 80);
-  }
+  audioEnabled = !audioEnabled;
   const btn = document.getElementById("btn-audio-toggle");
-  if (btn) btn.textContent = audioMuted ? "🔇" : "🔊";
-}
-
-async function syncWakeLock(mode) {
-  try {
-    if (!("wakeLock" in navigator) || !navigator.wakeLock) return;
-    if (mode === "AUTO" || mode === "MANUAL") {
-      if (!wakeLockSentinel) {
-        wakeLockSentinel = await navigator.wakeLock.request("screen");
-        wakeLockSentinel.addEventListener("release", () => {
-          wakeLockSentinel = null;
-        });
-      }
-    } else if (wakeLockSentinel) {
-      await wakeLockSentinel.release();
-      wakeLockSentinel = null;
-    }
-  } catch (_) {}
-}
-
-async function toggleTargetLock() {
-  unlockAudioContext();
-  try {
-    const res = await fetch("/api/target_lock", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ lock: !targetColorLocked }),
-    });
-    const data = await res.json();
-    if (data.ok) {
-      targetColorLocked = Boolean(data.target_locked);
-      const btn = document.getElementById("btn-lock-target");
-      if (btn) {
-        btn.textContent = targetColorLocked
-          ? "🎯 Оператор зафіксований (Скинути)"
-          : "🎯 Зафіксувати мене";
-        btn.style.background = targetColorLocked ? "#15803d" : "#1d4ed8";
-      }
-      if (!targetColorLocked && !data.target_locked) {
-        const pill = document.getElementById("dist-pill");
-        if (pill && !pill.textContent.includes("м")) {
-          pill.textContent = "Станьте у кадр для фіксації";
-        }
-      }
-    }
-  } catch (err) {
-    console.error("Target lock error:", err);
+  if (btn) btn.classList.toggle("active", audioEnabled);
+  if (audioEnabled) {
+    unlockAudioContext();
+    playBeep(880, 0.08);
   }
 }
 
-async function calibrateDistance125() {
-  unlockAudioContext();
-  const btn = document.getElementById("btn-calib-dist");
-  try {
-    if (btn) btn.disabled = true;
-    const res = await fetch("/api/calibrate_distance", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    const data = await res.json();
-    if (data.ok) {
-      pidInputsInitialized = false;
-      syncPidInputsFromTelemetry({
-        pid_gains: data.pid_gains,
-        vision: { target_box_height: data.target_box_height_px },
-      });
-      if (btn) {
-        btn.textContent = `📏 ОК (${data.target_box_height_px} px)`;
-        btn.style.background = "#15803d";
-        setTimeout(() => {
-          btn.textContent = "📏 Калібрувати 1.25 м";
-          btn.style.background = "#1d4ed8";
-        }, 2000);
-      }
-    } else if (btn) {
-      btn.textContent = "❌ Немає людини в кадрі";
-      btn.style.background = "#b91c1c";
-      setTimeout(() => {
-        btn.textContent = "📏 Калібрувати 1.25 м";
-        btn.style.background = "#1d4ed8";
-      }, 2000);
-    }
-  } catch (_) {
-  } finally {
-    if (btn) btn.disabled = false;
+// ---------------- TABS & VIDEO PAUSE ----------------
+function switchTab(tabName) {
+  activeTab = tabName;
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-view").forEach((v) => {
+    v.classList.toggle("active", v.id === `tab-${tabName}`);
+  });
+  if (tabName === "system") {
+    fetchOperators();
+    fetchDiagnostics();
   }
 }
 
-function syncPidInputsFromTelemetry(t) {
-  if (pidInputsInitialized || !t || !t.pid_gains) return;
-  const g = t.pid_gains;
-  const setVal = (id, val) => {
-    const el = document.getElementById(id);
-    if (el && val !== undefined && val !== null) {
-      el.value = val;
-    }
-  };
-  const setChk = (id, val) => {
-    const el = document.getElementById(id);
-    if (el && val !== undefined && val !== null) {
-      el.checked = Boolean(val);
-    }
-  };
-  setVal("input-steer-kp", g.steer_kp);
-  setVal("input-steer-ki", g.steer_ki);
-  setVal("input-steer-kd", g.steer_kd);
-  setVal("input-speed-kp", g.speed_kp);
-  setVal("input-speed-ki", g.speed_ki);
-  setVal("input-speed-kd", g.speed_kd);
-  const targetBh =
-    g.target_box_height_px !== undefined
-      ? g.target_box_height_px
-      : t.vision && t.vision.target_box_height;
-  setVal("input-target-bh", targetBh);
-  setVal("input-calib-k", g.distance_calib_k);
-  setVal("input-motor-trim", g.motor_trim);
-  setChk("chk-inv-left", g.invert_left_motor);
-  setChk("chk-inv-right", g.invert_right_motor);
-  setChk("chk-cam-hflip", g.camera_hflip);
-  setChk("chk-cam-vflip", g.camera_vflip);
-  pidInputsInitialized = true;
+function toggleVideoStream() {
+  videoPaused = !videoPaused;
+  applyVideoStreamState();
 }
 
-async function savePidSettings() {
-  const statusEl = document.getElementById("pid-save-status");
-  const btnEl = document.getElementById("btn-save-pid");
-  const payload = {
-    steer_kp: parseFloat(document.getElementById("input-steer-kp").value),
-    steer_ki: parseFloat(document.getElementById("input-steer-ki").value),
-    steer_kd: parseFloat(document.getElementById("input-steer-kd").value),
-    speed_kp: parseFloat(document.getElementById("input-speed-kp").value),
-    speed_ki: parseFloat(document.getElementById("input-speed-ki").value),
-    speed_kd: parseFloat(document.getElementById("input-speed-kd").value),
-    target_box_height_px: parseInt(document.getElementById("input-target-bh").value, 10),
-    distance_calib_k: parseFloat(document.getElementById("input-calib-k").value),
-    motor_trim: parseFloat(document.getElementById("input-motor-trim").value),
-    invert_left_motor: Boolean(document.getElementById("chk-inv-left").checked),
-    invert_right_motor: Boolean(document.getElementById("chk-inv-right").checked),
-    camera_hflip: Boolean(document.getElementById("chk-cam-hflip").checked),
-    camera_vflip: Boolean(document.getElementById("chk-cam-vflip").checked),
-  };
-
-  try {
-    if (btnEl) btnEl.disabled = true;
-    const res = await fetch("/api/pid", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (data.ok) {
-      pidInputsInitialized = false;
-      syncPidInputsFromTelemetry({
-        pid_gains: data.pid_gains,
-        vision: { target_box_height: data.target_box_height_px },
-      });
-      if (statusEl) {
-        statusEl.textContent = "Збережено ✓";
-        statusEl.style.color = "#4ade80";
-      }
-    } else if (statusEl) {
-      statusEl.textContent = "Помилка валідації";
-      statusEl.style.color = "#f87171";
+function applyVideoStreamState() {
+  const img = document.getElementById("video-stream");
+  const mask = document.getElementById("video-paused-mask");
+  const btn = document.getElementById("btn-video-toggle");
+  const shouldPause = videoPaused || document.hidden;
+  if (img) {
+    if (shouldPause) {
+      img.removeAttribute("src");
+    } else if (!img.getAttribute("src")) {
+      img.setAttribute("src", "/video_feed?t=" + Date.now());
     }
-  } catch (err) {
-    if (statusEl) {
-      statusEl.textContent = "Помилка мережі";
-      statusEl.style.color = "#f87171";
-    }
-  } finally {
-    if (btnEl) btnEl.disabled = false;
   }
+  if (mask) mask.classList.toggle("hidden", !videoPaused);
+  if (btn) btn.classList.toggle("active", !videoPaused);
+}
+
+document.addEventListener("visibilitychange", applyVideoStreamState);
+
+// ---------------- API HELPERS ----------------
+async function apiPost(url, payload = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
 }
 
 async function setMode(mode) {
   unlockAudioContext();
   try {
-    const res = await fetch("/api/mode", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode }),
-    });
-    const data = await res.json();
+    const data = await apiPost("/api/mode", { mode });
     if (data.ok) {
-      updateModeButtons(data.mode);
-      syncWakeLock(data.mode);
+      currentMode = data.mode;
+      renderModeUI(currentMode);
     }
   } catch (err) {
-    console.error("Failed to switch mode:", err);
+    console.error("Mode switch error:", err);
   }
 }
 
-function updateModeButtons(mode) {
-  currentMode = mode;
-  document.getElementById("btn-mode-auto").classList.toggle("active", mode === "AUTO");
-  document.getElementById("btn-mode-manual").classList.toggle("active", mode === "MANUAL");
-  document.getElementById("btn-mode-stop").classList.toggle("active", mode === "STOP");
+function renderModeUI(mode) {
+  const bAuto = document.getElementById("btn-mode-auto");
+  const bMan = document.getElementById("btn-mode-manual");
+  const bStop = document.getElementById("btn-mode-stop");
+  bAuto.className = "mode-btn" + (mode === "AUTO" ? " active-auto" : "");
+  bMan.className = "mode-btn" + (mode === "MANUAL" ? " active-manual" : "");
+  bStop.className = "mode-btn" + (mode === "STOP" ? " active-stop" : "");
+
+  document.getElementById("panel-auto").classList.toggle("hidden", mode !== "AUTO");
+  document.getElementById("panel-manual").classList.toggle("hidden", mode !== "MANUAL");
+  document.getElementById("panel-stop").classList.toggle("hidden", mode !== "STOP");
+  document.getElementById("hud-stop-stamp").classList.toggle("hidden", mode !== "STOP");
 }
 
-async function sendManualCommand(x, y, forceImmediate = false) {
-  const isStop = Math.abs(x) < 0.01 && Math.abs(y) < 0.01;
-  const nowMs = performance.now();
-  if (!isStop && !forceImmediate) {
-    if (manualReqInFlight || nowMs - lastManualSendMs < 60) {
+function setPowerLimit(pwm) {
+  manualMaxPwm = pwm;
+  document.querySelectorAll(".limit-group .seg-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.limit) === pwm);
+  });
+}
+
+function setManualStyle(style) {
+  manualStyle = style;
+  document.getElementById("btn-style-joy").classList.toggle("active", style === "joystick");
+  document.getElementById("btn-style-dpad").classList.toggle("active", style === "dpad");
+  document.getElementById("manual-joystick-wrap").classList.toggle("hidden", style !== "joystick");
+  document.getElementById("manual-dpad-wrap").classList.toggle("hidden", style !== "dpad");
+}
+
+// ---------------- MANUAL DRIVE (JOYSTICK, DPAD, WASD) ----------------
+function computeManualVector() {
+  if (joyVector.active) return { x: joyVector.x, y: joyVector.y };
+  if (dpadVector.active) return { x: dpadVector.x, y: dpadVector.y };
+  let x = 0;
+  let y = 0;
+  if (pressedKeys.has("KeyW") || pressedKeys.has("ArrowUp")) y += 1;
+  if (pressedKeys.has("KeyS") || pressedKeys.has("ArrowDown")) y -= 1;
+  if (pressedKeys.has("KeyD") || pressedKeys.has("ArrowRight")) x += 0.85;
+  if (pressedKeys.has("KeyA") || pressedKeys.has("ArrowLeft")) x -= 0.85;
+  return { x, y };
+}
+
+function sendManualTick() {
+  if (currentMode !== "MANUAL") return;
+  const vec = computeManualVector();
+  if (vec.x === 0 && vec.y === 0 && !joyVector.active && !dpadVector.active && pressedKeys.size === 0) {
+    return;
+  }
+  apiPost("/api/manual", { x: vec.x, y: vec.y, max_pwm: manualMaxPwm }).catch(() => {});
+}
+
+function sendManualStop() {
+  if (currentMode === "MANUAL") {
+    apiPost("/api/manual", { x: 0, y: 0, max_pwm: manualMaxPwm }).catch(() => {});
+  }
+}
+
+function initJoystick() {
+  const zone = document.getElementById("joystick-zone");
+  const knob = document.getElementById("joystick-knob");
+  if (!zone || !knob) return;
+
+  let activePtr = null;
+  const maxDist = 76;
+
+  function updateFromPoint(clientX, clientY) {
+    const rect = zone.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    let dx = clientX - cx;
+    let dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist > maxDist) {
+      dx = (dx / dist) * maxDist;
+      dy = (dy / dist) * maxDist;
+    }
+    knob.style.transform = `translate(${dx}px, ${dy}px)`;
+    joyVector.x = Number((dx / maxDist).toFixed(3));
+    joyVector.y = Number((-dy / maxDist).toFixed(3));
+    joyVector.active = true;
+    sendManualTick();
+  }
+
+  function resetKnob() {
+    activePtr = null;
+    knob.style.transform = "translate(0px, 0px)";
+    joyVector.x = 0;
+    joyVector.y = 0;
+    joyVector.active = false;
+    sendManualStop();
+  }
+
+  zone.addEventListener("pointerdown", (e) => {
+    if (currentMode !== "MANUAL") return;
+    unlockAudioContext();
+    activePtr = e.pointerId;
+    zone.setPointerCapture(e.pointerId);
+    updateFromPoint(e.clientX, e.clientY);
+  });
+  zone.addEventListener("pointermove", (e) => {
+    if (activePtr !== e.pointerId) return;
+    updateFromPoint(e.clientX, e.clientY);
+  });
+  zone.addEventListener("pointerup", (e) => {
+    if (activePtr === e.pointerId) resetKnob();
+  });
+  zone.addEventListener("pointercancel", (e) => {
+    if (activePtr === e.pointerId) resetKnob();
+  });
+}
+
+function initDpad() {
+  document.querySelectorAll(".dpad-btn").forEach((btn) => {
+    const x = Number(btn.dataset.x || 0);
+    const y = Number(btn.dataset.y || 0);
+    const start = (e) => {
+      e.preventDefault();
+      if (currentMode !== "MANUAL") return;
+      unlockAudioContext();
+      btn.classList.add("pressed");
+      dpadVector = { x, y, active: true };
+      sendManualTick();
+    };
+    const end = () => {
+      btn.classList.remove("pressed");
+      dpadVector = { x: 0, y: 0, active: false };
+      sendManualStop();
+    };
+    btn.addEventListener("pointerdown", start);
+    btn.addEventListener("pointerup", end);
+    btn.addEventListener("pointerleave", end);
+    btn.addEventListener("pointercancel", end);
+  });
+}
+
+function initKeyboard() {
+  const driveKeys = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+  window.addEventListener("keydown", (e) => {
+    if (document.activeElement && ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      pressedKeys.clear();
+      setMode("STOP");
       return;
     }
-  }
-  lastManualSendMs = nowMs;
-  const maxPwm = parseInt(document.getElementById("manual-speed-limit").value, 10) || 190;
-  if (currentMode !== "MANUAL" && !isStop) {
-    currentMode = "MANUAL";
-    await setMode("MANUAL");
-  }
-  manualReqInFlight = true;
-  try {
-    await fetch("/api/manual", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ x, y, max_pwm: maxPwm }),
-    });
-  } catch (err) {
-    // Ignore transient network hiccups
-  } finally {
-    manualReqInFlight = false;
-  }
-}
-
-function updateSensorCard(idSuffix, cm, stopThreshold) {
-  const valEl = document.getElementById(`val-${idSuffix}`);
-  const barEl = document.getElementById(`bar-${idSuffix}`);
-  const boxEl = document.getElementById(`us-box-${idSuffix}`);
-  if (!valEl || !barEl || !boxEl) return;
-
-  valEl.textContent = cm;
-  const pct = Math.max(5, Math.min(100, (cm / 250.0) * 100));
-  barEl.style.width = `${pct}%`;
-
-  if (cm < stopThreshold) {
-    barEl.style.backgroundColor = "#ef4444";
-    boxEl.classList.add("danger");
-  } else if (cm < 75) {
-    barEl.style.backgroundColor = "#f59e0b";
-    boxEl.classList.remove("danger");
-  } else {
-    barEl.style.backgroundColor = "#22c55e";
-    boxEl.classList.remove("danger");
-  }
-}
-
-function updatePwmBar(barId, valId, pwm) {
-  const bar = document.getElementById(barId);
-  const lbl = document.getElementById(valId);
-  if (!bar || !lbl) return;
-
-  lbl.textContent = pwm > 0 ? `+${pwm}` : `${pwm}`;
-  const halfPct = (Math.min(255, Math.abs(pwm)) / 255.0) * 50.0;
-  if (pwm >= 0) {
-    bar.style.left = "50%";
-    bar.style.width = `${halfPct}%`;
-    bar.style.backgroundColor = "#22c55e";
-  } else {
-    bar.style.left = `${50.0 - halfPct}%`;
-    bar.style.width = `${halfPct}%`;
-    bar.style.backgroundColor = "#f59e0b";
-  }
-}
-
-async function pollTelemetry() {
-  if (isPollingTelemetry) return;
-  isPollingTelemetry = true;
-  try {
-    const res = await fetch("/api/telemetry");
-    const t = await res.json();
-
-    const connDot = document.getElementById("conn-dot");
-    if (connDot) {
-      connDot.style.backgroundColor = "#22c55e";
-      connDot.style.boxShadow = "0 0 8px #22c55e";
-    }
-
-    updateModeButtons(t.mode);
-
-    // Header status, CPU Thermal Guard & Undervoltage Banner
-    document.getElementById("badge-fps").textContent = `${t.fps.toFixed(1)} FPS`;
-    const tempBadge = document.getElementById("badge-temp");
-    const uvBanner = document.getElementById("undervoltage-banner");
-    if (tempBadge && t.thermal) {
-      const tempC = t.thermal.cpu_temp_c;
-      const tState = t.thermal.state;
-      tempBadge.textContent = `CPU: ${tempC.toFixed(1)}°C${tState !== "NORMAL" ? " (" + tState + ")" : ""}`;
-      if (tempC >= 76.0) {
-        tempBadge.style.color = "#f87171";
-      } else if (tempC >= 68.0) {
-        tempBadge.style.color = "#fbbf24";
-      } else {
-        tempBadge.style.color = "#4ade80";
-      }
-      if (uvBanner) {
-        uvBanner.style.display = t.thermal.undervoltage ? "block" : "none";
-      }
-    }
-    const lockBtn = document.getElementById("btn-lock-target");
-    if (lockBtn && t.vision && t.vision.target_locked !== undefined) {
-      targetColorLocked = Boolean(t.vision.target_locked);
-      lockBtn.textContent = targetColorLocked
-        ? `🎯 Зафіксований (${Math.round((t.vision.color_match || 0) * 100)}%)`
-        : "🎯 Зафіксувати мене";
-      lockBtn.style.background = targetColorLocked ? "#15803d" : "#1d4ed8";
-    }
-
-    // Conditionally show Demo Panel sections only when simulated hardware is active
-    const demoPanel = document.getElementById("demo-panel");
-    const demoCamCtrl = document.getElementById("demo-camera-controls");
-    const demoUsCtrl = document.getElementById("demo-us-controls");
-    if (demoPanel && t.demo && t.sensors) {
-      const showCam = Boolean(t.demo.is_demo_camera);
-      const showUs = Boolean(t.sensors.simulation);
-      if (demoCamCtrl) demoCamCtrl.style.display = showCam ? "block" : "none";
-      if (demoUsCtrl) demoUsCtrl.style.display = showUs ? "block" : "none";
-      demoPanel.style.display = showCam || showUs ? "block" : "none";
-    }
-
-    // Operator HTTP-safe Web Audio + Vibration alerts on critical state changes
-    const reason = String((t.motors && t.motors.status_reason) || "");
-    let alertKey = "";
-    if (t.thermal && t.thermal.undervoltage) {
-      alertKey = "danger:uv";
-    } else if (
-      reason.includes("OBSTACLE_STOP") ||
-      reason.includes("BLOCKED_OBSTACLE") ||
-      reason.includes("CAMERA_FAULT") ||
-      String(t.sensors.esp_state || "").includes("TIMEOUT")
-    ) {
-      alertKey = `danger:${reason}`;
-    } else if (t.mode === "AUTO" && reason === "TARGET_LOST_SOFT_STOP") {
-      alertKey = "lost";
-    }
-    if (alertKey && alertKey !== lastAlertKey) {
-      triggerOperatorAlert(alertKey.startsWith("danger") ? "danger" : "lost");
-    }
-    lastAlertKey = alertKey;
-    const uartBadge = document.getElementById("badge-uart");
-    if (t.sensors.uart_connected) {
-      uartBadge.textContent = `UART: ${t.sensors.port}`;
-      uartBadge.style.color = "#4ade80";
-    } else {
-      uartBadge.textContent = "UART: SIM MODE";
-      uartBadge.style.color = "#fbbf24";
-    }
-    document.getElementById("sub-status").textContent =
-      `Камера: ${t.camera_source} | ШІ: ${t.vision.detector}`;
-
-    // Ultrasonic sensors (D1..D4)
-    const stopCm = t.sensors.obstacle_stop_cm || 35;
-    updateSensorCard("d1", t.sensors.d1_front_left, stopCm);
-    updateSensorCard("d2", t.sensors.d2_front_right, stopCm);
-    updateSensorCard("d3", t.sensors.d3_left, stopCm);
-    updateSensorCard("d4", t.sensors.d4_right, stopCm);
-
-    const espChip = document.getElementById("esp-state-chip");
-    espChip.textContent = `ESP32: ${t.sensors.esp_state}`;
-    if (String(t.sensors.esp_state).includes("OBSTACLE")) {
-      espChip.style.background = "rgba(239, 68, 68, 0.22)";
-      espChip.style.color = "#f87171";
-    } else {
-      espChip.style.background = "rgba(34, 197, 94, 0.18)";
-      espChip.style.color = "#4ade80";
-    }
-
-    // Motors & UART frame
-    updatePwmBar("bar-lpwm", "val-lpwm", t.motors.left_pwm);
-    updatePwmBar("bar-rpwm", "val-rpwm", t.motors.right_pwm);
-    document.getElementById("val-uart-tx").textContent = t.sensors.last_tx;
-    document.getElementById("val-status-reason").textContent = t.motors.status_reason;
-
-    // Vision & PID metrics
-    const distPill = document.getElementById("dist-pill");
-    const aiChip = document.getElementById("ai-det-chip");
-    if (t.vision.detected) {
-      distPill.textContent = `Дистанція: ${t.vision.distance_m.toFixed(2)} м (Ціль 1.0–1.5 м)`;
-      aiChip.textContent = `ЦІЛЬ АКТИВНА (${Math.round(t.vision.confidence * 100)}%)`;
-      aiChip.style.color = "#4ade80";
-      document.getElementById("val-cx-cy").textContent = `${t.vision.cx}, ${t.vision.cy}`;
-      document.getElementById("val-box-h").textContent = t.vision.box_height;
-      document.getElementById("val-dist-m").textContent = t.vision.distance_m.toFixed(2);
-    } else {
-      distPill.textContent = "Людину не знайдено — плавна зупинка";
-      aiChip.textContent = " ПОШУК ЦІЛІ...";
-      aiChip.style.color = "#fbbf24";
-      document.getElementById("val-cx-cy").textContent = "-- , --";
-      document.getElementById("val-box-h").textContent = "0";
-      document.getElementById("val-dist-m").textContent = "--";
-    }
-
-    const ex = t.motors.pid && t.motors.pid.error_x !== undefined ? t.motors.pid.error_x : 0;
-    const eh = t.motors.pid && t.motors.pid.error_h !== undefined ? t.motors.pid.error_h : 0;
-    document.getElementById("val-pid-err").textContent = `${ex} / ${eh}`;
-    syncPidInputsFromTelemetry(t);
-  } catch (err) {
-    const connDot = document.getElementById("conn-dot");
-    if (connDot) {
-      connDot.style.backgroundColor = "#ef4444";
-      connDot.style.boxShadow = "0 0 8px #ef4444";
-    }
-  } finally {
-    isPollingTelemetry = false;
-  }
-}
-
-// --- Virtual Touch Joystick Setup ---
-function setupJoystick() {
-  const base = document.getElementById("joystick-base");
-  const stick = document.getElementById("joystick-stick");
-  const maxRadius = 52;
-  let cachedRect = null;
-
-  function handleMove(clientX, clientY) {
-    const rect = cachedRect || base.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
-    const centerY = rect.top + rect.height / 2;
-
-    let dx = clientX - centerX;
-    let dy = clientY - centerY;
-    const dist = Math.hypot(dx, dy);
-    if (dist > maxRadius) {
-      dx = (dx / dist) * maxRadius;
-      dy = (dy / dist) * maxRadius;
-    }
-
-    stick.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
-    joyX = +(dx / maxRadius).toFixed(2);
-    joyY = +(-dy / maxRadius).toFixed(2); // Up is positive forward
-    sendManualCommand(joyX, joyY);
-  }
-
-  function resetStick() {
-    joyActive = false;
-    cachedRect = null;
-    joyX = 0.0;
-    joyY = 0.0;
-    stick.style.transform = "translate(-50%, -50%)";
-    if (manualHeartbeatTimer) {
-      clearInterval(manualHeartbeatTimer);
-      manualHeartbeatTimer = null;
-    }
-    sendManualCommand(0, 0, true);
-  }
-
-  base.addEventListener("pointerdown", (e) => {
-    unlockAudioContext();
-    joyActive = true;
-    cachedRect = base.getBoundingClientRect();
-    base.setPointerCapture(e.pointerId);
-    handleMove(e.clientX, e.clientY);
-    if (!manualHeartbeatTimer) {
-      manualHeartbeatTimer = setInterval(() => {
-        if (joyActive) sendManualCommand(joyX, joyY);
-      }, 150);
-    }
-  });
-
-  base.addEventListener("pointermove", (e) => {
-    if (!joyActive) return;
-    handleMove(e.clientX, e.clientY);
-  });
-
-  base.addEventListener("pointerup", resetStick);
-  base.addEventListener("pointercancel", resetStick);
-
-  // D-Pad buttons
-  document.querySelectorAll(".dpad-btn").forEach((btn) => {
-    let dpadInterval = null;
-    const bx = parseFloat(btn.dataset.x || "0");
-    const by = parseFloat(btn.dataset.y || "0");
-
-    const startPress = (e) => {
+    if (driveKeys.has(e.code) && currentMode === "MANUAL") {
       e.preventDefault();
-      sendManualCommand(bx, by);
-      dpadInterval = setInterval(() => sendManualCommand(bx, by), 150);
-    };
-    const endPress = (e) => {
-      e.preventDefault();
-      if (dpadInterval) {
-        clearInterval(dpadInterval);
-        dpadInterval = null;
+      if (!pressedKeys.has(e.code)) {
+        pressedKeys.add(e.code);
+        sendManualTick();
       }
-      sendManualCommand(0, 0);
-    };
-
-    btn.addEventListener("pointerdown", startPress);
-    btn.addEventListener("pointerup", endPress);
-    btn.addEventListener("pointerleave", endPress);
-    btn.addEventListener("pointercancel", endPress);
+    }
   });
-
-  const speedSlider = document.getElementById("manual-speed-limit");
-  speedSlider.addEventListener("input", () => {
-    document.getElementById("lbl-speed-limit").textContent = speedSlider.value;
+  window.addEventListener("keyup", (e) => {
+    if (driveKeys.has(e.code)) {
+      pressedKeys.delete(e.code);
+      if (pressedKeys.size === 0) sendManualStop();
+    }
   });
 }
 
-// --- Demo Simulator Testbench Controls ---
-async function toggleDemoAuto() {
-  demoAutoMotion = !demoAutoMotion;
-  const btn = document.getElementById("btn-demo-auto");
-  btn.classList.toggle("active", demoAutoMotion);
-  btn.textContent = `Авто-рух людини: ${demoAutoMotion ? "УВІМК" : "ВИМК"}`;
-  await fetch("/api/demo", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ auto_motion: demoAutoMotion }),
-  });
+// ---------------- QUICK ACTIONS ----------------
+async function toggleTargetLock() {
+  try {
+    const res = await apiPost("/api/target_lock", { lock: !targetLocked });
+    targetLocked = Boolean(res.target_locked);
+    updateLockButtons();
+  } catch (err) {
+    console.error("Target lock error:", err);
+  }
 }
 
-async function toggleDemoPerson() {
-  demoPersonVisible = !demoPersonVisible;
-  const btn = document.getElementById("btn-demo-vis");
-  btn.classList.toggle("active", !demoPersonVisible);
-  btn.textContent = `Людина в кадрі: ${demoPersonVisible ? "ТАК" : "ВТРАЧЕНО"}`;
-  await fetch("/api/demo", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ person_visible: demoPersonVisible }),
-  });
-}
-
-async function setUsPreset(preset) {
-  const map = {
-    clear: "btn-us-clear",
-    slowdown: "btn-us-slow",
-    side_left: "btn-us-left",
-    stop: "btn-us-stop",
-  };
-  Object.entries(map).forEach(([k, id]) => {
+function updateLockButtons() {
+  const label = targetLocked ? "Зняти фіксацію" : "Зафіксувати оператора";
+  ["btn-manual-lock", "btn-auto-lock", "btn-stop-lock"].forEach((id) => {
     const el = document.getElementById(id);
-    if (el) el.classList.toggle("active", k === preset);
-  });
-  await fetch("/api/demo", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sim_preset: preset }),
+    if (!el) return;
+    el.textContent = label;
+    el.classList.toggle("active-lock", targetLocked);
   });
 }
 
-function onDemoSliderChange() {
-  const xPct = parseInt(document.getElementById("slider-demo-x").value, 10);
-  const distCm = parseInt(document.getElementById("slider-demo-dist").value, 10);
-  document.getElementById("lbl-demo-x").textContent = `${xPct}%`;
-  document.getElementById("lbl-demo-dist").textContent = `${(distCm / 100).toFixed(2)} м`;
-
-  demoAutoMotion = false;
-  const btn = document.getElementById("btn-demo-auto");
-  if (btn) {
-    btn.classList.remove("active");
-    btn.textContent = "Авто-рух людини: ВИМК";
+async function calibrateDistance125() {
+  try {
+    const res = await apiPost("/api/calibrate_distance", {});
+    if (res.ok) {
+      if (res.settings) populateSettingsForm(res.settings);
+      showSettingsToast(`Відкалібровано 1.25 м (H=${res.target_box_height_px} px, K=${res.distance_calib_k})`);
+    } else {
+      alert(res.error || "Не вдалося відкалібрувати дистанцію");
+    }
+  } catch (err) {
+    console.error("Calibration error:", err);
   }
-
-  if (demoSliderTimer) clearTimeout(demoSliderTimer);
-  demoSliderTimer = setTimeout(() => {
-    fetch("/api/demo", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        auto_motion: false,
-        target_x_norm: xPct / 100.0,
-        target_dist_m: distCm / 100.0,
-      }),
-    }).catch(() => {});
-  }, 80);
 }
 
-// --- Diagnostics Checklist & Live Event Console ---
-let diagPollTimer = null;
-let lastDiagData = null;
+async function reconnectEsp32() {
+  try {
+    const res = await apiPost("/api/uart/reconnect", {});
+    showSettingsToast(res.connected ? `ESP32 підключено (${res.port})` : "ESP32 не знайдено — режим симуляції");
+    fetchDiagnostics();
+  } catch (err) {
+    console.error("Reconnect error:", err);
+  }
+}
 
-async function refreshDiagnostics() {
+async function toggleSensorBypass() {
+  try {
+    const res = await apiPost("/api/sensor_bypass", { bypass: !sensorBypass });
+    if (res.ok) {
+      sensorBypass = Boolean(res.sensor_bypass);
+      renderSensorBypassUI();
+      showSettingsToast(sensorBypass ? "Тестовий режим (без датчиків) УВІМКНЕНО" : "Тестовий режим вимкнено — захист 360° активний");
+    }
+  } catch (err) {
+    console.error("Bypass toggle error:", err);
+  }
+}
+
+function renderSensorBypassUI() {
+  const box = document.getElementById("bypass-box");
+  const btn = document.getElementById("btn-sensor-bypass");
+  if (box) box.classList.toggle("active", sensorBypass);
+  if (btn) {
+    btn.textContent = sensorBypass ? "Вимкнути" : "Увімкнути";
+    btn.classList.toggle("danger", sensorBypass);
+  }
+}
+
+// ---------------- 360° OPERATORS DATABASE ----------------
+async function fetchOperators() {
+  try {
+    const res = await fetch("/api/operators");
+    const data = await res.json();
+    if (!data.ok) return;
+    renderOperatorsList(data.operators || []);
+    syncWhitelistCheckboxes(Boolean(data.whitelist_only), (data.operators || []).length);
+    renderScanStatus(data.scan);
+  } catch (_) {}
+}
+
+function syncWhitelistCheckboxes(enabled, count) {
+  const q = document.getElementById("chk-whitelist-quick");
+  const s = document.getElementById("chk-whitelist-sys");
+  const lbl = document.getElementById("lbl-whitelist-quick");
+  if (q) q.checked = enabled;
+  if (s) s.checked = enabled;
+  if (lbl) lbl.textContent = `Тільки скановані люди (${count})`;
+}
+
+async function toggleWhitelist(enabled) {
+  try {
+    const res = await apiPost("/api/operators/whitelist", { whitelist_only: Boolean(enabled) });
+    if (res.ok) {
+      fetchOperators();
+    }
+  } catch (err) {
+    console.error("Whitelist toggle error:", err);
+  }
+}
+
+async function startOperatorScan() {
+  const nameInput = document.getElementById("op-scan-name");
+  const calibChk = document.getElementById("op-scan-calib");
+  const name = (nameInput ? nameInput.value : "").trim();
+  if (!name) {
+    alert("Введіть ім'я людини перед скануванням.");
+    return;
+  }
+  try {
+    const res = await apiPost("/api/operators/scan", {
+      name,
+      duration_s: 4.5,
+      calibrate_125m: Boolean(calibChk && calibChk.checked),
+    });
+    if (res.ok) {
+      renderScanStatus(res.scan);
+      if (nameInput) nameInput.value = "";
+    } else {
+      alert(res.error || "Помилка запуску сканування");
+    }
+  } catch (err) {
+    console.error("Scan error:", err);
+  }
+}
+
+async function deleteOperator(opId) {
+  try {
+    const res = await fetch(`/api/operators/${encodeURIComponent(opId)}`, { method: "DELETE" });
+    const data = await res.json();
+    if (data.ok) {
+      renderOperatorsList(data.operators || []);
+      fetchOperators();
+    }
+  } catch (err) {
+    console.error("Delete operator error:", err);
+  }
+}
+
+function renderOperatorsList(ops) {
+  const sig = JSON.stringify(ops.map((o) => [o.id, o.name, o.views_count]));
+  if (sig === lastOperatorListSig) return;
+  lastOperatorListSig = sig;
+
+  const container = document.getElementById("operators-list");
+  if (!container) return;
+  if (!ops.length) {
+    container.innerHTML = `<div class="empty-note">Поки немає сканованих людей — введіть ім'я та натисніть «Сканувати».</div>`;
+    return;
+  }
+  container.innerHTML = ops
+    .map((op) => {
+      const thumbs = (op.thumbnails || [])
+        .map((src) => `<img src="${src}" alt="">`)
+        .join("");
+      return `
+        <div class="op-item-card">
+          <div class="op-thumbs">${thumbs}</div>
+          <div class="op-item-meta">
+            <span class="op-item-name">${escapeHtml(op.name)}</span>
+            <span class="op-item-sub">${op.views_count} ракурсів · ${escapeHtml(op.created_at || "")}</span>
+          </div>
+          <button type="button" class="btn-ghost-sm" onclick="deleteOperator('${escapeHtml(op.id)}')">Видалити</button>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderScanStatus(scan) {
+  const wrap = document.getElementById("scan-progress-wrap");
+  const fill = document.getElementById("scan-progress-fill");
+  const txt = document.getElementById("scan-progress-text");
+  const banner = document.getElementById("hud-scan-banner");
+  const btn = document.getElementById("btn-op-scan");
+  if (!scan) return;
+
+  if (scan.active) {
+    if (wrap) wrap.classList.remove("hidden");
+    if (fill) fill.style.width = `${Math.round((scan.progress || 0) * 100)}%`;
+    const msg = `Сканування «${scan.name}»: ${scan.remaining_s} с · ракурсів ${scan.views_captured}/${scan.max_views}`;
+    if (txt) txt.textContent = msg;
+    if (banner) {
+      banner.textContent = msg;
+      banner.classList.remove("hidden");
+    }
+    if (btn) btn.disabled = true;
+  } else {
+    if (wrap) wrap.classList.add("hidden");
+    if (banner) banner.classList.add("hidden");
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---------------- 31 SYSTEM SETTINGS ----------------
+function populateSettingsForm(settings) {
+  if (!settings) return;
+  document.querySelectorAll("[data-key]").forEach((el) => {
+    const key = el.dataset.key;
+    if (!(key in settings)) return;
+    if (el.type === "checkbox") {
+      el.checked = Boolean(settings[key]);
+    } else if (document.activeElement !== el) {
+      el.value = settings[key];
+    }
+  });
+}
+
+function collectSettingsForm() {
+  const payload = {};
+  document.querySelectorAll("[data-key]").forEach((el) => {
+    const key = el.dataset.key;
+    if (el.type === "checkbox") {
+      payload[key] = Boolean(el.checked);
+    } else {
+      const val = el.value.replace(",", ".");
+      if (val !== "") payload[key] = Number(val);
+    }
+  });
+  return payload;
+}
+
+async function saveSettings() {
+  try {
+    const payload = collectSettingsForm();
+    const res = await apiPost("/api/settings", payload);
+    if (res.ok) {
+      populateSettingsForm(res.settings);
+      showSettingsToast(`Збережено ${res.updated_count} параметрів у settings.json`);
+    } else {
+      showSettingsToast("Помилка: " + (res.errors || []).join(", "));
+    }
+  } catch (err) {
+    console.error("Save settings error:", err);
+  }
+}
+
+async function resetSettings() {
+  if (!confirm("Скинути всі 31 параметр до заводських значень?")) return;
+  try {
+    const res = await apiPost("/api/settings/reset", {});
+    if (res.ok) {
+      populateSettingsForm(res.settings);
+      showSettingsToast("Усі 31 параметр скинуто до стандартних.");
+    }
+  } catch (err) {
+    console.error("Reset settings error:", err);
+  }
+}
+
+function showSettingsToast(msg) {
+  const el = document.getElementById("settings-toast");
+  if (!el) return;
+  el.textContent = msg;
+  setTimeout(() => {
+    if (el.textContent === msg) el.textContent = "";
+  }, 4500);
+}
+
+// ---------------- DIAGNOSTICS ----------------
+async function fetchDiagnostics() {
   try {
     const res = await fetch("/api/logs");
     const data = await res.json();
-    lastDiagData = data;
-
     const stagesEl = document.getElementById("diag-stages");
     if (stagesEl && Array.isArray(data.stages)) {
-      stagesEl.innerHTML = "";
-      data.stages.forEach((st) => {
-        const row = document.createElement("div");
-        row.className = "diag-stage-row";
+      stagesEl.innerHTML = data.stages
+        .map(
+          (st) => `
+          <div class="diag-stage-row">
+            <span class="diag-dot ${escapeHtml(st.status)}"></span>
+            <span class="diag-name">${escapeHtml(st.name)}</span>
+            <span class="diag-detail">${escapeHtml(st.detail)}</span>
+          </div>`
+        )
+        .join("");
+    }
+    const consoleEl = document.getElementById("diag-console");
+    if (consoleEl && Array.isArray(data.logs)) {
+      diagLogsText = data.logs
+        .map((l) => `[${l.ts}] [${l.level}] ${l.logger}: ${l.msg}`)
+        .join("\n");
+      const atBottom = consoleEl.scrollTop + consoleEl.clientHeight >= consoleEl.scrollHeight - 24;
+      consoleEl.textContent = diagLogsText || "Журнал подій порожній.";
+      if (atBottom) consoleEl.scrollTop = consoleEl.scrollHeight;
+    }
+  } catch (_) {}
+}
 
-        const dot = document.createElement("span");
-        const stClass = st.status === "ok" ? "ok" : st.status === "err" ? "err" : "warn";
-        dot.className = `diag-dot ${stClass}`;
+function copyDiagLog() {
+  if (!diagLogsText) return;
+  navigator.clipboard.writeText(diagLogsText).then(
+    () => showSettingsToast("Лог скопійовано у буфер обміну."),
+    () => {}
+  );
+}
 
-        const name = document.createElement("span");
-        name.className = "diag-stage-name";
-        name.textContent = st.name;
+async function clearDiagLog() {
+  await apiPost("/api/logs/clear", {});
+  fetchDiagnostics();
+}
 
-        const detail = document.createElement("span");
-        detail.className = "diag-stage-detail";
-        detail.textContent = st.detail;
+// ---------------- TELEMETRY POLLING ----------------
+function setBiBar(fillId, pwm) {
+  const fill = document.getElementById(fillId);
+  if (!fill) return;
+  const pct = Math.min(100, Math.round((Math.abs(pwm) / 255) * 100));
+  const half = pct / 2;
+  if (pwm >= 0) {
+    fill.classList.remove("rev");
+    fill.style.left = "50%";
+    fill.style.width = `${half}%`;
+  } else {
+    fill.classList.add("rev");
+    fill.style.left = `${50 - half}%`;
+    fill.style.width = `${half}%`;
+  }
+}
 
-        row.appendChild(dot);
-        row.appendChild(name);
-        row.appendChild(detail);
-        stagesEl.appendChild(row);
-      });
+function updateRadarCell(valId, barId, boxId, cm, stopCm) {
+  const valEl = document.getElementById(valId);
+  const barEl = document.getElementById(barId);
+  const boxEl = document.getElementById(boxId);
+  if (valEl) valEl.textContent = `${cm} см`;
+  const pct = Math.max(4, Math.min(100, Math.round((cm / 400) * 100)));
+  const danger = cm < stopCm;
+  const warn = !danger && cm < stopCm * 2;
+  if (barEl) {
+    barEl.style.width = `${pct}%`;
+    barEl.className = "rad-fill" + (danger ? " danger" : warn ? " warn" : "");
+  }
+  if (boxEl) {
+    boxEl.classList.toggle("danger", danger);
+    boxEl.classList.toggle("warn", warn);
+  }
+}
+
+function formatHeaderSubtitle(data) {
+  const mode = data.mode;
+  const reason = (data.motors && data.motors.status_reason) || "";
+  if (mode === "STOP") return "Зупинено";
+  if (mode === "MANUAL") {
+    if (reason.includes("BLOCKED_FRONT")) return "Ручний — стоп перешкода спереду";
+    if (reason.includes("BLOCKED_REAR")) return "Ручний — стоп перешкода ззаду";
+    return reason === "MANUAL_DRIVING" || reason === "MANUAL_BYPASS_DRIVING"
+      ? "Ручний режим — рух"
+      : "Ручний режим — очікування";
+  }
+  if (reason.includes("PASS_CORNER")) return "Авто — обхід кута";
+  if (reason.includes("SEARCH_PIVOT")) return "Авто — розворот 180° (пошук)";
+  if (reason.includes("OBSTACLE")) return "Авто — перешкода (стоп)";
+  if (reason.includes("TARGET_DIST_OK")) return "Авто — утримання дистанції 1.0–1.5 м";
+  if (reason.includes("FOLLOWING")) return "Авто — супровід оператора";
+  if (reason.includes("TTC")) return "Авто — екстрене гальмування (TTC)";
+  return "Ціль втрачено — зупинка";
+}
+
+async function pollTelemetry() {
+  try {
+    const res = await fetch("/api/telemetry");
+    const d = await res.json();
+
+    currentMode = d.mode || "STOP";
+    renderModeUI(currentMode);
+
+    sensorBypass = Boolean(d.sensor_bypass);
+    renderSensorBypassUI();
+
+    const s = d.sensors || {};
+    const v = d.vision || {};
+    const m = d.motors || {};
+    const t = d.thermal || {};
+    const ops = d.operators || {};
+
+    targetLocked = Boolean(v.target_locked);
+    updateLockButtons();
+
+    // Header
+    document.getElementById("header-subtitle").textContent = formatHeaderSubtitle(d);
+    const espBadge = document.getElementById("badge-esp");
+    const hDot = document.getElementById("header-dot");
+    if (s.rx_stale || String(s.esp_state).includes("TIMEOUT") || String(s.esp_state).includes("ERR")) {
+      espBadge.textContent = "ESP ERR";
+      espBadge.className = "pill-badge err";
+      hDot.className = "status-dot err";
+    } else if (s.sensor_bypass) {
+      espBadge.textContent = "BYPASS";
+      espBadge.className = "pill-badge warn";
+      hDot.className = "status-dot warn";
+    } else if (s.uart_connected) {
+      espBadge.textContent = "ESP OK";
+      espBadge.className = "pill-badge ok";
+      hDot.className = "status-dot ok";
+    } else {
+      espBadge.textContent = "ESP SIM";
+      espBadge.className = "pill-badge warn";
+      hDot.className = "status-dot ok";
     }
 
-    const logBox = document.getElementById("diag-log-box");
-    if (logBox && Array.isArray(data.logs)) {
-      const nearBottom =
-        logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 36;
-      logBox.innerHTML = "";
-      if (data.logs.length === 0) {
-        logBox.textContent = "(Подій поки немає)";
+    const cpuBadge = document.getElementById("badge-cpu");
+    const temp = Number(t.cpu_temp_c || 0);
+    cpuBadge.textContent = `${Math.round(temp)}°C`;
+    cpuBadge.className = "pill-badge " + (t.undervoltage || temp >= 78 ? "err" : temp >= 68 ? "warn" : "ok");
+
+    // Video overlays
+    const fpsEl = document.getElementById("hud-fps-pill");
+    if (fpsEl) fpsEl.textContent = `${Math.round(Number(d.fps || 0))} FPS`;
+    const tgtPill = document.getElementById("hud-target-pill");
+    if (tgtPill) {
+      if (v.detected) {
+        const who = v.operator_name ? `Оператор: ${v.operator_name}` : "Людина в кадрі";
+        const src = v.distance_source === "FUSED_US" ? " · УЗ" : "";
+        tgtPill.textContent = `${who} · ${Number(v.distance_m).toFixed(2)} м${src}`;
+      } else if (v.occluded) {
+        tgtPill.textContent = "Утримання цілі (перекриття)...";
       } else {
-        data.logs.forEach((entry) => {
-          const line = document.createElement("div");
-          const lvl = String(entry.level || "INFO").toUpperCase();
-          line.className =
-            lvl === "ERROR" || lvl === "CRITICAL"
-              ? "diag-line err"
-              : lvl === "WARNING"
-              ? "diag-line warn"
-              : "diag-line";
-          line.textContent = `[${entry.ts}] [${lvl}] ${entry.logger}: ${entry.msg}`;
-          logBox.appendChild(line);
-        });
-      }
-      if (nearBottom) {
-        logBox.scrollTop = logBox.scrollHeight;
+        tgtPill.textContent = "Ціль не в кадрі";
       }
     }
-  } catch (_) {}
-}
 
-async function clearDiagnosticsLog() {
-  try {
-    await fetch("/api/logs/clear", { method: "POST" });
-    await refreshDiagnostics();
-  } catch (_) {}
-}
+    // 4-Sensor strip
+    const stopCm = Number(s.obstacle_stop_cm || 35);
+    const d1 = Number(s.d1_front ?? s.d1_front_left ?? 0);
+    const d2 = Number(s.d2_rear ?? s.d2_front_right ?? 0);
+    const d3 = Number(s.d3_left ?? 0);
+    const d4 = Number(s.d4_right ?? 0);
+    [
+      ["strip-d3", "strip-cell-d3", d3],
+      ["strip-d1", "strip-cell-d1", d1],
+      ["strip-d2", "strip-cell-d2", d2],
+      ["strip-d4", "strip-cell-d4", d4],
+    ].forEach(([valId, cellId, cm]) => {
+      const el = document.getElementById(valId);
+      const cell = document.getElementById(cellId);
+      if (el) el.textContent = cm;
+      if (cell) {
+        cell.classList.toggle("danger", !sensorBypass && cm < stopCm);
+        cell.classList.toggle("warn", !sensorBypass && cm >= stopCm && cm < stopCm * 2);
+      }
+    });
 
-async function copyDiagnosticsLog() {
-  const btn = document.getElementById("btn-copy-log");
-  if (!lastDiagData) await refreshDiagnostics();
-  if (!lastDiagData) return;
-  const stageLines = (lastDiagData.stages || []).map(
-    (s) => `[${String(s.status || "").toUpperCase()}] ${s.name}: ${s.detail}`
-  );
-  const logLines = (lastDiagData.logs || []).map(
-    (e) => `[${e.ts}] [${e.level}] ${e.logger}: ${e.msg}`
-  );
-  const fullText = [...stageLines, "--- LOGS ---", ...logLines].join("\n");
+    // Motor readouts
+    const lPwm = Number(m.left_pwm || 0);
+    const rPwm = Number(m.right_pwm || 0);
+    const lPct = Math.round((lPwm / 255) * 100);
+    const rPct = Math.round((rPwm / 255) * 100);
 
-  let copied = false;
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(fullText);
-      copied = true;
+    document.getElementById("manual-pwm-readout").textContent = `Л ${lPct}% / П ${rPct}%`;
+    document.getElementById("auto-l-pct").textContent = `${lPct}%`;
+    document.getElementById("auto-r-pct").textContent = `${rPct}%`;
+    setBiBar("auto-l-fill", lPwm);
+    setBiBar("auto-r-fill", rPwm);
+
+    // AUTO operator card
+    const opTitle = document.getElementById("auto-op-title");
+    const opSub = document.getElementById("auto-op-sub");
+    const opDist = document.getElementById("auto-op-dist");
+    const opAvatar = document.getElementById("auto-op-avatar");
+    if (v.detected) {
+      opTitle.textContent = v.operator_name || "Людина в кадрі";
+      opSub.textContent = formatHeaderSubtitle(d);
+      opDist.textContent = `${Number(v.distance_m).toFixed(2)} м` + (v.distance_source === "FUSED_US" ? " · УЗ" : "");
+    } else {
+      opTitle.textContent = "Очікування цілі";
+      opSub.textContent = formatHeaderSubtitle(d);
+      opDist.textContent = "-- м";
     }
+    if (v.operator_thumb) {
+      if (!opAvatar.dataset.thumb || opAvatar.dataset.thumb !== v.operator_thumb) {
+        opAvatar.dataset.thumb = v.operator_thumb;
+        opAvatar.innerHTML = `<img src="${v.operator_thumb}" alt="">`;
+      }
+    } else if (opAvatar.dataset.thumb) {
+      opAvatar.dataset.thumb = "";
+      opAvatar.innerHTML = `<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="8" r="4"/><path d="M5 20c0-3.8 3.1-6 7-6s7 2.2 7 6"/></svg>`;
+    }
+
+    syncWhitelistCheckboxes(Boolean(ops.whitelist_only), Number(ops.count || 0));
+    if (ops.scan) renderScanStatus(ops.scan);
+
+    // Tab 2: 360° Radar & Telemetry
+    const radEsp = document.getElementById("radar-esp-badge");
+    if (radEsp) {
+      radEsp.textContent = `ESP32: ${s.esp_state || "OK"}`;
+      radEsp.className = "pill-badge " + (String(s.esp_state).includes("OBSTACLE") || String(s.esp_state).includes("ERR") ? "err" : "ok");
+    }
+    updateRadarCell("rad-d1-val", "rad-d1-bar", "rad-box-d1", d1, stopCm);
+    updateRadarCell("rad-d2-val", "rad-d2-bar", "rad-box-d2", d2, stopCm);
+    updateRadarCell("rad-d3-val", "rad-d3-bar", "rad-box-d3", d3, stopCm);
+    updateRadarCell("rad-d4-val", "rad-d4-bar", "rad-box-d4", d4, stopCm);
+
+    document.getElementById("telem-track-badge").textContent = v.detected ? "Супровід" : "Пошук";
+    document.getElementById("t-left-val").textContent = `${lPwm} (${lPct}%)`;
+    document.getElementById("t-right-val").textContent = `${rPwm} (${rPct}%)`;
+    setBiBar("t-left-bar", lPwm);
+    setBiBar("t-right-bar", rPwm);
+    document.getElementById("t-dist").textContent = v.detected ? `${Number(v.distance_m).toFixed(2)} м` : "-- м";
+    document.getElementById("t-bh").textContent = `${v.box_height || 0} px`;
+    document.getElementById("t-cam-fps").textContent = `${Number(d.fps || 0).toFixed(1)} FPS · ${v.detector || "AI"}`;
+    document.getElementById("t-cpu-pwr").textContent = `${temp.toFixed(1)}°C · ${t.undervoltage ? "5V LOW!" : "5V OK"}`;
+    document.getElementById("t-uart-pkt").textContent = s.last_tx || "<CMD,0,0>";
+    document.getElementById("t-uart-cnt").textContent = `${s.tx_count || 0} / ${s.rx_count || 0}`;
+
+    // Hydrate 31 settings once on first load
+    if (!settingsHydrated && d.settings) {
+      populateSettingsForm(d.settings);
+      settingsHydrated = true;
+    }
+
+    // Audio alert on critical state transitions
+    const criticalKey = (t.undervoltage ? "UV" : "") + (String(m.status_reason).includes("OBSTACLE") ? "OBS" : "");
+    if (criticalKey && criticalKey !== lastAlertState) {
+      playBeep(440, 0.18);
+    }
+    lastAlertState = criticalKey;
   } catch (_) {}
-
-  if (!copied) {
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = fullText;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      copied = document.execCommand("copy");
-      document.body.removeChild(ta);
-    } catch (_) {}
-  }
-
-  if (btn) {
-    btn.textContent = copied ? "✅ Скопійовано" : "❌ Виділіть вручну";
-    setTimeout(() => {
-      btn.textContent = "📋 Копіювати";
-    }, 1800);
-  }
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+// ---------------- INIT ----------------
 window.addEventListener("DOMContentLoaded", () => {
-  setupJoystick();
+  initJoystick();
+  initDpad();
+  initKeyboard();
+  renderModeUI(currentMode);
+
   pollTelemetry();
-  setInterval(pollTelemetry, 120);
+  fetchOperators();
+  fetchDiagnostics();
 
-  // Poll /api/logs only when Diagnostics drawer is expanded (0 overhead during normal driving)
-  const diagPanel = document.getElementById("diag-console-panel");
-  if (diagPanel) {
-    diagPanel.addEventListener("toggle", () => {
-      if (diagPanel.open) {
-        refreshDiagnostics();
-        if (!diagPollTimer) {
-          diagPollTimer = setInterval(refreshDiagnostics, 1000);
-        }
-      } else if (diagPollTimer) {
-        clearInterval(diagPollTimer);
-        diagPollTimer = null;
-      }
-    });
-  }
-
-  // Pause MJPEG stream when smartphone screen locks or tab is hidden to save RPi4 CPU & heat
-  const videoImg = document.getElementById("video-stream");
-  if (videoImg) {
-    const streamUrl = videoImg.getAttribute("src");
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) {
-        videoImg.src = "";
-      } else {
-        videoImg.src = `${streamUrl}?t=${Date.now()}`;
-      }
-    });
-  }
+  setInterval(pollTelemetry, 300);
+  setInterval(() => {
+    if (activeTab === "system") {
+      fetchDiagnostics();
+      fetchOperators();
+    }
+  }, 1500);
+  manualSendTimer = setInterval(sendManualTick, 80);
 });

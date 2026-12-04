@@ -18,6 +18,8 @@ models/*_ncnn_model/
 .vscode/
 *.log
 
-# Runtime persisted PID settings
+# Runtime persisted settings & 360° operator Re-ID database
 settings.json
 .settings_*.tmp
+operators.json
+.operators_*.tmp
