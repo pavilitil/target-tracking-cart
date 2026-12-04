@@ -183,10 +183,10 @@ function initJoystick() {
   if (!zone || !knob) return;
 
   let activePtr = null;
-  const maxDist = 76;
 
   function updateFromPoint(clientX, clientY) {
     const rect = zone.getBoundingClientRect();
+    const maxDist = Math.max(48, rect.width * 0.34);
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     let dx = clientX - cx;
