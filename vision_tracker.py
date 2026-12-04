@@ -1,27 +1,35 @@
 """
 Camera Capture (Picamera2 OV5647 CSI / OpenCV V4L2 / Interactive Demo Mode)
-and Asynchronous AI Person Detection & Tracking (YOLOv8n NCNN / PyTorch / MediaPipe / HOG Fallback)
-with 1D Alpha-Beta filtering (cx, box_height) and short occlusion hold (< 0.4s).
+and Asynchronous AI Person Detection & Tracking (YOLOv8n NCNN / PyTorch / Demo Fallback)
+with 1D Alpha-Beta filtering (cx, box_height), short occlusion hold (< 0.4s),
+360° Dual-Zone HSV Re-ID Operator Database (operators.json + Whitelist),
+and Smart Thermal Guard (SLEEP_IDLE / ECO_IDLE / THERMAL_ECO / THERMAL_PROTECT).
 Resolution: 640x480 @ 30 FPS.
 """
 
+import base64
+import json
 import logging
 import math
 import os
 import subprocess
+import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-# Cap OpenMP / OpenBLAS / MKL thread pools on 4-core ARM Cortex-A72 to prevent thermal runaway
+# Eliminate OpenMP/GOMP busy-wait spinning on 4-core ARM Cortex-A72 (drops NCNN CPU temp ~84°C -> 65-71°C)
 os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("GOMP_SPINCOUNT", "0")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import cv2
 import numpy as np
-from config import CartConfig, CONFIG
+from config import CartConfig, CONFIG, OPERATORS_FILE
 
 try:
     cv2.setNumThreads(2)
@@ -43,14 +51,18 @@ class DetectionResult:
     bbox: Tuple[int, int, int, int] = (0, 0, 0, 0)  # (x1, y1, x2, y2)
     confidence: float = 0.0
     distance_m: float = 0.0
+    distance_source: str = "CAMERA"  # "CAMERA" | "FUSED_US"
     detector_name: str = "NONE"
     vx: float = 0.0             # Horizontal velocity (px/s) from 1D Alpha-Beta filter
     v_box_height: float = 0.0   # Bounding-box height rate (px/s) from 1D Alpha-Beta filter
     occluded: bool = False      # True while coasting through a short occlusion (< 0.4s)
-    target_locked: bool = False # True when operator clothing color Re-ID lock is active
-    color_match: float = 0.0    # Clothing HSV histogram correlation (0.0..1.0)
+    target_locked: bool = False # True when manual color lock or whitelist operator match is active
+    color_match: float = 0.0    # Dual-zone HSV histogram correlation (0.0..1.0)
     posture_state: str = "STANDING"  # "STANDING" | "CROUCHED" | "CLIPPED_NEAR"
     raw_box_height: int = 0     # Uncompensated pixel height before posture compensation
+    operator_id: str = ""
+    operator_name: str = ""
+    operator_thumb: str = ""
 
 
 def read_cpu_temperature_c() -> float:
@@ -144,6 +156,282 @@ class AlphaBetaFilter1D:
         return x_pred, v_eff
 
 
+def _extract_region_hist(roi: np.ndarray) -> Optional[np.ndarray]:
+    if roi is None or roi.size == 0 or roi.shape[0] < 8 or roi.shape[1] < 8:
+        return None
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(
+        hsv,
+        np.array((0, 30, 30), dtype=np.uint8),
+        np.array((180, 255, 250), dtype=np.uint8),
+    )
+    if cv2.countNonZero(mask) >= 20:
+        hist = cv2.calcHist([hsv], [0, 1], mask, [16, 16], [0, 180, 0, 256])
+    else:
+        hist = cv2.calcHist([hsv], [1, 2], None, [16, 16], [0, 256, 0, 256])
+    cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+    return hist.astype(np.float32)
+
+
+def extract_dual_zone_hist(
+    frame: np.ndarray, bbox: Tuple[int, int, int, int]
+) -> Optional[Tuple[np.ndarray, Optional[np.ndarray]]]:
+    """
+    Extracts normalized Dual-Zone HSV histograms:
+      - Upper zone (torso): 20%..55% of box height
+      - Lower zone (pants/legs): 56%..90% of box height (optional if clipped/short)
+    """
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = bbox
+    bw = x2 - x1
+    bh = y2 - y1
+    if bw < 16 or bh < 32:
+        return None
+
+    tx1 = max(0, int(x1 + bw * 0.22))
+    tx2 = min(w, int(x2 - bw * 0.22))
+    uy1 = max(0, int(y1 + bh * 0.20))
+    uy2 = min(h, int(y1 + bh * 0.56))
+    upper = _extract_region_hist(frame[uy1:uy2, tx1:tx2])
+    if upper is None:
+        return None
+
+    ly1 = max(0, int(y1 + bh * 0.56))
+    ly2 = min(h, int(y1 + bh * 0.90))
+    lower = _extract_region_hist(frame[ly1:ly2, tx1:tx2]) if (ly2 - ly1 >= 10) else None
+    return upper, lower
+
+
+def compare_dual_zone_pair(
+    ref_pair: Tuple[np.ndarray, Optional[np.ndarray]],
+    cand_pair: Tuple[np.ndarray, Optional[np.ndarray]],
+) -> float:
+    ref_u, ref_l = ref_pair
+    cand_u, cand_l = cand_pair
+    sim_u = max(0.0, float(cv2.compareHist(ref_u, cand_u, cv2.HISTCMP_CORREL)))
+    if ref_l is not None and cand_l is not None:
+        sim_l = max(0.0, float(cv2.compareHist(ref_l, cand_l, cv2.HISTCMP_CORREL)))
+        return 0.62 * sim_u + 0.38 * sim_l
+    return sim_u
+
+
+def make_person_thumbnail(frame: np.ndarray, bbox: Tuple[int, int, int, int]) -> str:
+    """Encodes a compact base64 JPEG thumbnail (88x116) of the scanned operator."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = bbox
+    pad_x = max(4, int((x2 - x1) * 0.08))
+    pad_y = max(4, int((y2 - y1) * 0.06))
+    cx1 = max(0, x1 - pad_x)
+    cy1 = max(0, y1 - pad_y)
+    cx2 = min(w, x2 + pad_x)
+    cy2 = min(h, y2 + pad_y)
+    crop = frame[cy1:cy2, cx1:cx2]
+    if crop.size == 0:
+        return ""
+    thumb = cv2.resize(crop, (88, 116), interpolation=cv2.INTER_AREA)
+    ok, enc = cv2.imencode(".jpg", thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+    if not ok:
+        return ""
+    return "data:image/jpeg;base64," + base64.b64encode(enc.tobytes()).decode("ascii")
+
+
+class OperatorDatabase:
+    """
+    Persistent 360° Operator Visual Re-ID database stored atomically in `operators.json`.
+    Each operator holds up to 10 multi-angle Dual-Zone HSV views (upper + lower clothing)
+    and up to 3 compact JPEG thumbnails, plus a persistent `whitelist_only` switch.
+    """
+
+    MAX_VIEWS = 10
+    MAX_THUMBS = 3
+
+    def __init__(self, path: str = OPERATORS_FILE, base_dir: Optional[str] = None) -> None:
+        self._base_dir = base_dir or _BASE_DIR
+        self._path = path if os.path.isabs(path) else os.path.join(self._base_dir, path)
+        self._lock = threading.Lock()
+        self._operators: List[Dict[str, Any]] = []
+        self._whitelist_only: bool = False
+        self.load()
+
+    def load(self) -> bool:
+        try:
+            with open(self._path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError) as exc:
+            logger.warning("Cannot read %s (%s) — starting empty operator DB", self._path, exc)
+            return False
+
+        if not isinstance(raw, dict):
+            return False
+        ops_in = raw.get("operators", [])
+        loaded_ops: List[Dict[str, Any]] = []
+        if isinstance(ops_in, list):
+            for item in ops_in:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                views_raw = item.get("views", [])
+                parsed_views: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
+                for v in views_raw[: self.MAX_VIEWS]:
+                    try:
+                        u_arr = np.array(v["u"], dtype=np.float32).reshape((16, 16))
+                        l_raw = v.get("l")
+                        l_arr = (
+                            np.array(l_raw, dtype=np.float32).reshape((16, 16))
+                            if l_raw is not None
+                            else None
+                        )
+                        parsed_views.append((u_arr, l_arr))
+                    except Exception:
+                        continue
+                if not parsed_views:
+                    continue
+                loaded_ops.append(
+                    {
+                        "id": str(item.get("id") or uuid.uuid4().hex[:8]),
+                        "name": str(item["name"])[:40],
+                        "created_at": str(item.get("created_at", "")),
+                        "views": parsed_views,
+                        "thumbnails": [
+                            str(t) for t in (item.get("thumbnails") or [])[: self.MAX_THUMBS]
+                        ],
+                    }
+                )
+        with self._lock:
+            self._operators = loaded_ops
+            self._whitelist_only = bool(raw.get("whitelist_only", False))
+        logger.info("Loaded %d operator(s) from %s (whitelist=%s)", len(loaded_ops), self._path, self._whitelist_only)
+        return True
+
+    def save(self) -> bool:
+        with self._lock:
+            payload = {
+                "whitelist_only": self._whitelist_only,
+                "operators": [
+                    {
+                        "id": op["id"],
+                        "name": op["name"],
+                        "created_at": op["created_at"],
+                        "views": [
+                            {
+                                "u": np.round(u, 4).flatten().tolist(),
+                                "l": np.round(l, 4).flatten().tolist() if l is not None else None,
+                            }
+                            for (u, l) in op["views"][: self.MAX_VIEWS]
+                        ],
+                        "thumbnails": op["thumbnails"][: self.MAX_THUMBS],
+                    }
+                    for op in self._operators
+                ],
+            }
+        tmp_path = None
+        try:
+            parent = os.path.dirname(self._path) or "."
+            os.makedirs(parent, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".operators_", suffix=".tmp", dir=parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, self._path)
+            return True
+        except OSError as exc:
+            logger.error("Cannot save operators to %s: %s", self._path, exc)
+            if tmp_path is not None:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            return False
+
+    def add_operator(
+        self,
+        name: str,
+        views: List[Tuple[np.ndarray, Optional[np.ndarray]]],
+        thumbnails: List[str],
+    ) -> Dict[str, Any]:
+        clean_name = name.strip()[:40] or "Оператор"
+        op_id = uuid.uuid4().hex[:8]
+        entry = {
+            "id": op_id,
+            "name": clean_name,
+            "created_at": time.strftime("%Y-%m-%d %H:%M"),
+            "views": views[: self.MAX_VIEWS],
+            "thumbnails": thumbnails[: self.MAX_THUMBS],
+        }
+        with self._lock:
+            self._operators = [o for o in self._operators if o["name"].lower() != clean_name.lower()]
+            self._operators.append(entry)
+        self.save()
+        return self._public_view(entry)
+
+    def delete_operator(self, op_id: str) -> bool:
+        with self._lock:
+            before = len(self._operators)
+            self._operators = [o for o in self._operators if o["id"] != op_id]
+            removed = len(self._operators) < before
+        if removed:
+            self.save()
+        return removed
+
+    def set_whitelist_only(self, enabled: bool) -> bool:
+        with self._lock:
+            self._whitelist_only = bool(enabled)
+        self.save()
+        return self._whitelist_only
+
+    @property
+    def whitelist_only(self) -> bool:
+        with self._lock:
+            return self._whitelist_only
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._operators)
+
+    @staticmethod
+    def _public_view(op: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": op["id"],
+            "name": op["name"],
+            "created_at": op["created_at"],
+            "views_count": len(op["views"]),
+            "thumbnails": list(op["thumbnails"]),
+        }
+
+    def list_public(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [self._public_view(op) for op in self._operators]
+
+    def match_candidate(
+        self, cand_pair: Tuple[np.ndarray, Optional[np.ndarray]]
+    ) -> Tuple[Optional[Dict[str, Any]], float]:
+        with self._lock:
+            ops_snapshot = list(self._operators)
+        if not ops_snapshot:
+            return None, 0.0
+        best_op = None
+        best_sim = 0.0
+        for op in ops_snapshot:
+            op_best = 0.0
+            for view_pair in op["views"]:
+                sim = compare_dual_zone_pair(view_pair, cand_pair)
+                if sim > op_best:
+                    op_best = sim
+            if op_best > best_sim:
+                best_sim = op_best
+                best_op = op
+        if best_op is None:
+            return None, 0.0
+        return {
+            "id": best_op["id"],
+            "name": best_op["name"],
+            "thumb": best_op["thumbnails"][0] if best_op["thumbnails"] else "",
+        }, best_sim
+
+
 class CameraStream:
     """
     Auto-detecting camera source:
@@ -182,7 +470,7 @@ class CameraStream:
                 picam.configure(cam_cfg)
                 picam.start()
                 self._picam2 = picam
-                model_name = cam_info[0].get("Model", "OV5647")
+                model_name = cam_info[0].get("Model", "ov5647")
                 self.source_type = f"PICAMERA2 ({model_name})"
                 logger.info("Initialized Picamera2 CSI camera: %s", self.source_type)
                 return
@@ -203,7 +491,6 @@ class CameraStream:
                     cap.set(cv2.CAP_PROP_FPS, self.cfg.target_fps)
                     ok, test_frame = cap.read()
                     if ok and test_frame is not None and test_frame.size > 0:
-                        # Avoid empty V4L2 ISP metadata nodes on RPi
                         if test_frame.shape[1] >= 160:
                             self._cap = cap
                             self.source_type = f"OPENCV (/dev/video{dev_idx})"
@@ -231,9 +518,7 @@ class CameraStream:
         return frame
 
     def read_frame(self) -> Tuple[np.ndarray, Optional[Tuple[int, int, int, int]]]:
-        """
-        Returns (bgr_frame, synthetic_bbox_or_None).
-        """
+        """Returns (bgr_frame, synthetic_bbox_or_None)."""
         if self._picam2 is not None:
             try:
                 frame = self._picam2.capture_array("main")
@@ -267,12 +552,10 @@ class CameraStream:
         w, h = self.cfg.frame_width, self.cfg.frame_height
         t = time.monotonic() - self._demo_start_time
 
-        # Render dark studio/corridor background with perspective floor grid
         frame = np.zeros((h, w, 3), dtype=np.uint8)
-        frame[: h // 2, :] = (28, 24, 20)   # Upper wall
-        frame[h // 2 :, :] = (42, 38, 34)   # Floor
+        frame[: h // 2, :] = (28, 24, 20)
+        frame[h // 2 :, :] = (42, 38, 34)
 
-        # Perspective lines on floor
         horizon_y = h // 2 - 10
         vanish_x = w // 2
         for offset in range(-600, 601, 120):
@@ -291,7 +574,6 @@ class CameraStream:
             return frame, None
 
         if self.demo_auto_motion:
-            # Smoothly oscillate target horizontally and in distance (0.95m .. 1.95m)
             x_norm = 0.5 + 0.28 * math.sin(t * 0.55)
             dist_m = 1.38 + 0.42 * math.sin(t * 0.32)
         else:
@@ -311,10 +593,8 @@ class CameraStream:
         y1 = max(8, cy - box_h // 2)
         y2 = min(h - 8, cy + box_h // 2)
 
-        # Draw stylized human silhouette so real detectors or demo tracker can visualize clearly
         head_r = max(12, box_h // 9)
         head_center = (cx, y1 + head_r + 6)
-        # Shadow on floor
         cv2.ellipse(
             frame,
             (cx, y2 - 4),
@@ -326,7 +606,6 @@ class CameraStream:
             -1,
             cv2.LINE_AA,
         )
-        # Torso
         torso_top = y1 + head_r * 2 + 10
         torso_bottom = y1 + int(box_h * 0.58)
         cv2.rectangle(
@@ -336,9 +615,7 @@ class CameraStream:
             (195, 135, 70),
             -1,
         )
-        # Head
         cv2.circle(frame, head_center, head_r, (185, 205, 235), -1, cv2.LINE_AA)
-        # Legs
         leg_w = max(8, box_w // 6)
         cv2.rectangle(
             frame,
@@ -373,22 +650,29 @@ class CameraStream:
 class PersonTracker:
     """
     Asynchronous AI Person Detector & Target Tracker for Raspberry Pi 4 (ARM Cortex-A72):
-      - Priority 1: Exported YOLOv8n NCNN model (`models/yolov8n_ncnn_model`) for ARM64 CPU
+      - Priority 1: Exported YOLOv8n NCNN model (`models/yolov8n_ncnn_model`)
       - Priority 2: PyTorch YOLOv8n (`models/yolov8n.pt`, class 0 = person)
       - Priority 3: Demo-AI (Synthetic target fallback when running headless/demo)
-    Runs heavy inference in a background daemon thread with a single-frame latest buffer
-    so the camera capture & MJPEG stream stay locked at 30 FPS.
-    Applies 1D Alpha-Beta filtering on `cx` and `box_height` and holds decaying target
-    state across short occlusions (< 0.4s).
+    Includes:
+      - 1D Alpha-Beta filtering on `cx` and `box_height`
+      - 360° Dual-Zone HSV Re-ID Operator Scanner + Whitelist (`operators.json`)
+      - Smart Thermal Guard with SLEEP_IDLE / ECO_IDLE / THERMAL_ECO / THERMAL_PROTECT
     """
 
-    def __init__(self, config: CartConfig = CONFIG, base_dir: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        config: CartConfig = CONFIG,
+        base_dir: Optional[str] = None,
+        operators_path: str = OPERATORS_FILE,
+        on_scan_calibrate: Optional[Callable[[int], None]] = None,
+    ) -> None:
         self.cfg = config
         self._base_dir = base_dir or _BASE_DIR
+        self._on_scan_calibrate = on_scan_calibrate
         self.active_backend: str = "INITIALIZING"
         self._yolo_model = None
+        self.operator_db = OperatorDatabase(path=operators_path, base_dir=self._base_dir)
 
-        # 1D Alpha-Beta filters for horizontal center (cx) and bounding-box height (box_height)
         self.cx_filter = AlphaBetaFilter1D(
             alpha=self.cfg.track_cx_alpha,
             beta=self.cfg.track_cx_beta,
@@ -400,7 +684,6 @@ class PersonTracker:
             max_velocity=800.0,
         )
 
-        # Smoothed auxiliary geometry & tracking state
         self._locked_cx: Optional[float] = None
         self._locked_cy: Optional[float] = None
         self._locked_bh: Optional[float] = None
@@ -410,20 +693,36 @@ class PersonTracker:
         self._last_seen_time: Optional[float] = None
         self._raw_visible: bool = False
 
-        # Operator clothing color Re-ID lock (HSV histogram of torso)
-        self._target_color_hist: Optional[np.ndarray] = None
-        self._last_torso_hist: Optional[np.ndarray] = None
+        # Manual one-click Dual-Zone HSV lock + matched operator metadata
+        self._target_color_pair: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None
+        self._last_dual_pair: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None
         self._last_raw_bbox: Optional[Tuple[int, int, int, int]] = None
         self._last_color_match: float = 0.0
         self._last_posture_state: str = "STANDING"
         self._last_raw_bh: int = 0
+        self._last_op_id: str = ""
+        self._last_op_name: str = ""
+        self._last_op_thumb: str = ""
 
-        # Smart Thermal Guard & Eco Pacing state (starts safe in STOP)
+        # 360° Operator Scan state (4.5s, up to 10 views, 3 thumbnails)
+        self._scan_active: bool = False
+        self._scan_name: str = ""
+        self._scan_start_time: float = 0.0
+        self._scan_duration_s: float = 4.5
+        self._scan_calibrate_125m: bool = False
+        self._scan_last_sample_time: float = 0.0
+        self._scan_views: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
+        self._scan_thumbs: List[str] = []
+        self._scan_box_heights: List[int] = []
+        self._scan_message: str = ""
+
+        # Smart Thermal Guard & Eco/Sleep Pacing
         self._operating_mode: str = "STOP"
+        self._stream_active: bool = False
         self.cpu_temp_c: float = read_cpu_temperature_c()
         self.throttled_hex: str = "0x0"
         self.undervoltage_now: bool = False
-        self.thermal_state: str = "NORMAL"
+        self.thermal_state: str = "SLEEP_IDLE"
         self._last_temp_check: float = 0.0
 
         # Background daemon inference thread with 1-slot latest-frame buffer
@@ -448,12 +747,6 @@ class PersonTracker:
         self._worker_thread.start()
 
     def _resolve_yolo_model(self) -> Tuple[str, bool]:
-        """
-        Resolves the preferred YOLO model path.
-        Checks for the exported NCNN directory (`models/yolov8n_ncnn_model`) first
-        before falling back to `models/yolov8n.pt`.
-        Returns (model_path, is_ncnn).
-        """
         ncnn_dir_cfg = getattr(self.cfg, "yolo_ncnn_model_dir", "yolov8n_ncnn_model")
         ncnn_candidates = [
             os.path.join(self._base_dir, "models", ncnn_dir_cfg),
@@ -479,7 +772,6 @@ class PersonTracker:
         return self.cfg.yolo_model_path, False
 
     def _init_detector(self) -> None:
-        # 1. Try YOLOv8n (preferring exported NCNN model on ARM64 over .pt)
         if self.cfg.preferred_detector.lower() in ("yolov8n", "yolo", "ncnn", "auto"):
             try:
                 try:
@@ -540,63 +832,153 @@ class PersonTracker:
         with self._lock:
             self._operating_mode = mode
 
+    def set_stream_active(self, active: bool) -> None:
+        with self._lock:
+            self._stream_active = bool(active)
+
     @staticmethod
     def _extract_torso_hist(frame: np.ndarray, bbox: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
-        """
-        Computes normalized 2D histogram of the person's torso region.
-        Applies an HSV chromatic mask so black/white/gray garments do not generate Hue noise;
-        falls back to unmasked S-V channels [1, 2] if fewer than 20 chromatic pixels exist.
-        """
-        h, w = frame.shape[:2]
-        x1, y1, x2, y2 = bbox
-        bw = x2 - x1
-        bh = y2 - y1
-        if bw < 16 or bh < 32:
-            return None
-        tx1 = max(0, int(x1 + bw * 0.22))
-        tx2 = min(w, int(x2 - bw * 0.22))
-        ty1 = max(0, int(y1 + bh * 0.22))
-        ty2 = min(h, int(y1 + bh * 0.58))
-        if tx2 - tx1 < 8 or ty2 - ty1 < 8:
-            return None
-        roi = frame[ty1:ty2, tx1:tx2]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(
-            hsv,
-            np.array((0, 30, 30), dtype=np.uint8),
-            np.array((180, 255, 250), dtype=np.uint8),
-        )
-        if cv2.countNonZero(mask) >= 20:
-            hist = cv2.calcHist([hsv], [0, 1], mask, [16, 16], [0, 180, 0, 256])
-        else:
-            hist = cv2.calcHist([hsv], [1, 2], None, [16, 16], [0, 256, 0, 256])
-        cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
-        return hist
+        pair = extract_dual_zone_hist(frame, bbox)
+        return pair[0] if pair is not None else None
 
     def set_target_color_lock(self, enabled: bool) -> bool:
-        """
-        Locks or unlocks operator clothing color Re-ID profile on-demand.
-        Only locks when a target person is actively visible in the current frame.
-        """
+        """Locks or unlocks operator clothing Dual-Zone HSV Re-ID profile on-demand."""
         with self._lock:
             if not enabled:
-                self._target_color_hist = None
-                self._last_torso_hist = None
+                self._target_color_pair = None
+                self._last_dual_pair = None
                 self._last_color_match = 0.0
                 return False
             if not self._raw_visible or self._latest_frame is None or self._last_raw_bbox is None:
                 return False
-            hist = self._extract_torso_hist(self._latest_frame, self._last_raw_bbox)
-            if hist is not None:
-                self._last_torso_hist = hist
-                self._target_color_hist = hist.copy()
+            pair = extract_dual_zone_hist(self._latest_frame, self._last_raw_bbox)
+            if pair is not None:
+                self._last_dual_pair = pair
+                self._target_color_pair = (
+                    pair[0].copy(),
+                    pair[1].copy() if pair[1] is not None else None,
+                )
                 self._last_color_match = 1.0
                 return True
             return False
 
     def is_target_color_locked(self) -> bool:
         with self._lock:
-            return self._target_color_hist is not None
+            return self._target_color_pair is not None
+
+    # --- 360° Operator Scanner API ---
+    def start_operator_scan(
+        self,
+        name: str,
+        duration_s: float = 4.5,
+        calibrate_125m: bool = False,
+    ) -> Dict[str, Any]:
+        clean_name = name.strip()[:40]
+        if not clean_name:
+            return {"ok": False, "error": "Введіть ім'я людини перед скануванням."}
+        now = time.monotonic()
+        with self._lock:
+            self._scan_active = True
+            self._scan_name = clean_name
+            self._scan_start_time = now
+            self._scan_duration_s = max(1.0, min(10.0, float(duration_s)))
+            self._scan_calibrate_125m = bool(calibrate_125m)
+            self._scan_last_sample_time = 0.0
+            self._scan_views = []
+            self._scan_thumbs = []
+            self._scan_box_heights = []
+            self._scan_message = f"Сканування {clean_name} — повільно оберніться на 360°"
+        self._frame_event.set()
+        logger.info("Started 360° operator scan for '%s' (%.1fs, calib=%s)", clean_name, duration_s, calibrate_125m)
+        return {"ok": True, "scan": self.get_scan_status()}
+
+    def cancel_operator_scan(self) -> None:
+        with self._lock:
+            self._scan_active = False
+            self._scan_views = []
+            self._scan_thumbs = []
+            self._scan_box_heights = []
+            self._scan_message = "Сканування скасовано"
+
+    def get_scan_status(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            active = self._scan_active
+            elapsed = max(0.0, now - self._scan_start_time) if active else 0.0
+            dur = self._scan_duration_s
+            progress = min(1.0, elapsed / dur) if active and dur > 0 else 0.0
+            return {
+                "active": active,
+                "name": self._scan_name,
+                "elapsed_s": round(elapsed, 2),
+                "duration_s": round(dur, 2),
+                "remaining_s": round(max(0.0, dur - elapsed), 1) if active else 0.0,
+                "progress": round(progress, 3),
+                "views_captured": len(self._scan_views),
+                "max_views": OperatorDatabase.MAX_VIEWS,
+                "message": self._scan_message,
+            }
+
+    def _process_scan_step(
+        self,
+        frame: np.ndarray,
+        raw_bbox: Optional[Tuple[int, int, int, int]],
+        now: float,
+    ) -> None:
+        finished_payload = None
+        calibrate_bh: Optional[int] = None
+
+        with self._lock:
+            if not self._scan_active:
+                return
+            elapsed = now - self._scan_start_time
+            if raw_bbox is not None and (now - self._scan_last_sample_time) >= 0.35:
+                if len(self._scan_views) < OperatorDatabase.MAX_VIEWS:
+                    pair = extract_dual_zone_hist(frame, raw_bbox)
+                    if pair is not None:
+                        self._scan_views.append(pair)
+                        self._scan_last_sample_time = now
+                        bh = max(20, int(raw_bbox[3] - raw_bbox[1]))
+                        self._scan_box_heights.append(bh)
+                        # Capture up to 3 evenly spaced thumbnails (1st, 4th, 7th view)
+                        if len(self._scan_thumbs) < OperatorDatabase.MAX_THUMBS and len(self._scan_views) in (1, 4, 7):
+                            thumb = make_person_thumbnail(frame, raw_bbox)
+                            if thumb:
+                                self._scan_thumbs.append(thumb)
+
+            if elapsed >= self._scan_duration_s or len(self._scan_views) >= OperatorDatabase.MAX_VIEWS:
+                self._scan_active = False
+                if self._scan_views:
+                    if not self._scan_thumbs and raw_bbox is not None:
+                        t = make_person_thumbnail(frame, raw_bbox)
+                        if t:
+                            self._scan_thumbs.append(t)
+                    finished_payload = (
+                        self._scan_name,
+                        list(self._scan_views),
+                        list(self._scan_thumbs),
+                    )
+                    if self._scan_calibrate_125m and self._scan_box_heights:
+                        sorted_bh = sorted(self._scan_box_heights)
+                        calibrate_bh = sorted_bh[len(sorted_bh) // 2]
+                    self._scan_message = (
+                        f"Збережено '{self._scan_name}' ({len(self._scan_views)} ракурсів)"
+                    )
+                else:
+                    self._scan_message = "Сканування завершено: людину не знайдено у кадрі"
+                self._scan_views = []
+                self._scan_thumbs = []
+                self._scan_box_heights = []
+
+        if finished_payload is not None:
+            op_name, views, thumbs = finished_payload
+            self.operator_db.add_operator(op_name, views, thumbs)
+            logger.info("360° scan saved operator '%s' (%d views, %d thumbs)", op_name, len(views), len(thumbs))
+            if calibrate_bh is not None and self._on_scan_calibrate is not None:
+                try:
+                    self._on_scan_calibrate(calibrate_bh)
+                except Exception as exc:
+                    logger.warning("Scan 1.25m auto-calibration callback failed: %s", exc)
 
     def get_thermal_status(self) -> Tuple[float, str, float]:
         """Returns (cpu_temp_c, thermal_state, target_ai_fps)."""
@@ -610,12 +992,20 @@ class PersonTracker:
         temp = self.cpu_temp_c
         with self._lock:
             mode = self._operating_mode
+            stream_active = self._stream_active
+            scan_active = self._scan_active
 
         warn_c = getattr(self.cfg, "thermal_warn_c", 70.0)
         prot_c = getattr(self.cfg, "thermal_protect_c", 78.0)
-        if mode != "AUTO":
+        if scan_active:
+            self.thermal_state = "SCAN_ACTIVE"
+            ai_fps = 10.0
+        elif mode == "STOP" and not stream_active:
+            self.thermal_state = "SLEEP_IDLE"
+            ai_fps = 0.0
+        elif mode != "AUTO":
             self.thermal_state = "ECO_IDLE"
-            ai_fps = getattr(self.cfg, "ai_max_fps_idle", 2.0)
+            ai_fps = getattr(self.cfg, "ai_max_fps_idle", 0.8)
         elif temp >= prot_c:
             self.thermal_state = "THERMAL_PROTECT"
             ai_fps = getattr(self.cfg, "ai_max_fps_protect", 3.5)
@@ -633,22 +1023,73 @@ class PersonTracker:
         demo_bbox: Optional[Tuple[int, int, int, int]],
         locked_cx: Optional[float],
         locked_cy: Optional[float],
-        target_hist: Optional[np.ndarray] = None,
-    ) -> Tuple[Optional[Tuple[int, int, int, int]], float, str, Optional[np.ndarray], float]:
+        target_pair: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
+        scan_active: bool = False,
+    ) -> Tuple[
+        Optional[Tuple[int, int, int, int]],
+        float,
+        str,
+        Optional[Tuple[np.ndarray, Optional[np.ndarray]]],
+        float,
+        Optional[Dict[str, Any]],
+    ]:
         h, w = frame.shape[:2]
         raw_bbox: Optional[Tuple[int, int, int, int]] = None
         conf: float = 0.0
         det_label: str = self.active_backend
-        best_hist: Optional[np.ndarray] = None
+        best_pair: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None
         best_sim: float = 0.0
-        min_sim = float(getattr(self.cfg, "min_color_similarity", 0.35))
+        best_op: Optional[Dict[str, Any]] = None
 
-        # 1. Run YOLOv8n (NCNN or PyTorch) on real camera frames (when demo_bbox is None)
+        min_sim = float(getattr(self.cfg, "min_color_similarity", 0.35))
+        whitelist_enforced = (
+            (not scan_active)
+            and self.operator_db.whitelist_only
+            and self.operator_db.count() > 0
+        )
+        has_registered_ops = self.operator_db.count() > 0
+
+        def _evaluate_candidate(cand_box: Tuple[int, int, int, int], c_val: float):
+            bx = (cand_box[0] + cand_box[2]) * 0.5
+            by = (cand_box[1] + cand_box[3]) * 0.5
+            if locked_cx is not None and locked_cy is not None:
+                dist_penalty = math.hypot(bx - locked_cx, by - locked_cy) / float(w)
+                score = c_val - 0.75 * dist_penalty
+            else:
+                score = c_val * ((cand_box[3] - cand_box[1]) / float(h))
+
+            cand_pair = None
+            sim = 0.0
+            matched_op = None
+
+            need_hist = (target_pair is not None) or has_registered_ops
+            if need_hist and not scan_active:
+                cand_pair = extract_dual_zone_hist(frame, cand_box)
+                if cand_pair is not None:
+                    if target_pair is not None:
+                        sim = compare_dual_zone_pair(target_pair, cand_pair)
+                        if sim < min_sim:
+                            return None
+                        score = score * 0.45 + sim * 0.65
+                    if has_registered_ops:
+                        op_info, op_sim = self.operator_db.match_candidate(cand_pair)
+                        if op_info is not None and op_sim >= min_sim:
+                            matched_op = op_info
+                            if target_pair is None:
+                                sim = op_sim
+                                score = score * 0.45 + op_sim * 0.65
+                        elif whitelist_enforced:
+                            return None
+                elif target_pair is not None or whitelist_enforced:
+                    return None
+            return score, cand_pair, sim, matched_op
+
+        # 1. Run YOLOv8n (NCNN or PyTorch) on real camera frames
         if self._yolo_model is not None and demo_bbox is None:
             try:
                 results = self._yolo_model.predict(
                     frame,
-                    classes=[0],  # class 0 = person
+                    classes=[0],
                     conf=self.cfg.yolo_conf_threshold,
                     imgsz=self.cfg.yolo_imgsz,
                     verbose=False,
@@ -661,69 +1102,38 @@ class PersonTracker:
                     boxes_xyxy = r.boxes.xyxy.cpu().numpy()
                     confs = r.boxes.conf.cpu().numpy()
                     for coords, c_val in zip(boxes_xyxy, confs):
-                        x1, y1, x2, y2 = (
+                        cand_box = (
                             int(coords[0]),
                             int(coords[1]),
                             int(coords[2]),
                             int(coords[3]),
                         )
                         c = float(c_val)
-                        bx = (x1 + x2) * 0.5
-                        by = (y1 + y2) * 0.5
-                        cand_box = (x1, y1, x2, y2)
-                        if locked_cx is not None and locked_cy is not None:
-                            dist_penalty = math.hypot(bx - locked_cx, by - locked_cy) / float(w)
-                            score = c - 0.75 * dist_penalty
-                        else:
-                            score = c * ((y2 - y1) / float(h))
-                        sim = 0.0
-                        cand_hist = None
-                        if target_hist is not None:
-                            cand_hist = self._extract_torso_hist(frame, cand_box)
-                            if cand_hist is not None:
-                                sim = max(
-                                    0.0,
-                                    float(
-                                        cv2.compareHist(
-                                            target_hist, cand_hist, cv2.HISTCMP_CORREL
-                                        )
-                                    ),
-                                )
-                            if sim < min_sim:
-                                continue  # Reject bystander whose clothing does not match locked operator
-                            score = score * 0.45 + sim * 0.65
+                        ev = _evaluate_candidate(cand_box, c)
+                        if ev is None:
+                            continue
+                        score, cand_pair, sim, matched_op = ev
                         if score > best_score:
                             best_score = score
                             best_box = cand_box
                             conf = c
+                            best_pair = cand_pair
                             best_sim = sim
-                            best_hist = cand_hist
+                            best_op = matched_op
                 raw_bbox = best_box
             except Exception as exc:
                 logger.debug("YOLOv8n inference error: %s", exc)
 
-        # 2. Use synthetic Demo BBox when in Demo Simulator mode
+        # 2. Synthetic Demo BBox fallback
         if raw_bbox is None and demo_bbox is not None:
-            cand_hist = None
-            sim = 0.0
-            accepted = True
-            if target_hist is not None:
-                cand_hist = self._extract_torso_hist(frame, demo_bbox)
-                if cand_hist is not None:
-                    sim = max(
-                        0.0,
-                        float(cv2.compareHist(target_hist, cand_hist, cv2.HISTCMP_CORREL)),
-                    )
-                if sim < min_sim:
-                    accepted = False
-            if accepted:
+            ev = _evaluate_candidate(demo_bbox, 0.94)
+            if ev is not None:
+                _, best_pair, best_sim, best_op = ev
                 raw_bbox = demo_bbox
                 conf = 0.94
-                best_hist = cand_hist
-                best_sim = sim
             det_label = f"{self.active_backend} (Demo)"
 
-        return raw_bbox, conf, det_label, best_hist, best_sim
+        return raw_bbox, conf, det_label, best_pair, best_sim, best_op
 
     def _apply_inference_output(
         self,
@@ -732,18 +1142,24 @@ class PersonTracker:
         det_label: str,
         sample_time: float,
         seq: int,
-        best_hist: Optional[np.ndarray] = None,
+        best_pair: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
         best_sim: float = 0.0,
+        best_op: Optional[Dict[str, Any]] = None,
     ) -> None:
         with self._lock:
             self._last_det_label = det_label
             if raw_bbox is not None:
                 self._last_raw_bbox = raw_bbox
-                if best_hist is not None:
-                    self._last_torso_hist = best_hist
-                    self._last_color_match = round(best_sim, 2)
+                self._last_dual_pair = best_pair
+                self._last_color_match = round(best_sim, 2) if best_pair is not None else 0.0
+                if best_op is not None:
+                    self._last_op_id = best_op["id"]
+                    self._last_op_name = best_op["name"]
+                    self._last_op_thumb = best_op["thumb"]
                 else:
-                    self._last_color_match = 0.0
+                    self._last_op_id = ""
+                    self._last_op_name = ""
+                    self._last_op_thumb = ""
 
                 x1, y1, x2, y2 = raw_bbox
                 raw_cx = (x1 + x2) * 0.5
@@ -752,8 +1168,6 @@ class PersonTracker:
                 raw_bh = max(20.0, float(y2 - y1))
                 self._last_raw_bh = int(round(raw_bh))
 
-                # Posture / Crouching & Vertical Border-Clipping Compensation:
-                # Cap effective_bh <= target_box_height_px so posture hold stops forward rush without reversing
                 aspect_ratio = raw_bw / raw_bh
                 frame_h = self.cfg.frame_height
                 clipped_near = (y1 <= 8 and y2 >= frame_h - 8) or (y1 <= 6 and raw_bw >= 115)
@@ -770,7 +1184,6 @@ class PersonTracker:
                     self._last_posture_state = "STANDING"
                     effective_bh = raw_bh
 
-                # If target was completely lost (> target_lost_timeout_s), re-seed filters cleanly
                 if (
                     self._last_seen_time is not None
                     and (sample_time - self._last_seen_time) > self.cfg.target_lost_timeout_s
@@ -799,17 +1212,16 @@ class PersonTracker:
             else:
                 self._raw_visible = False
                 self._last_raw_bbox = None
-                self._last_torso_hist = None
+                self._last_dual_pair = None
                 self._last_color_match = 0.0
+                self._last_op_id = ""
+                self._last_op_name = ""
+                self._last_op_thumb = ""
 
             self._completed_seq = seq
             self._result_event.set()
 
     def _inference_worker(self) -> None:
-        """
-        Daemon thread that always processes the most recent frame from the 1-slot buffer.
-        Intermediate frames arriving while YOLOv8n is busy are overwritten so lag never builds up.
-        """
         last_seq = 0
         while self._running:
             self._frame_event.wait(timeout=0.10)
@@ -826,44 +1238,71 @@ class PersonTracker:
                 seq = self._submitted_seq
                 locked_cx = self._locked_cx
                 locked_cy = self._locked_cy
-                target_hist = self._target_color_hist
+                target_pair = self._target_color_pair
+                scan_active = self._scan_active
                 self._frame_event.clear()
+
+            # Sleep AI completely in SLEEP_IDLE (STOP + no viewer + no scan) on real camera
+            if demo_bbox is None and self._yolo_model is not None and not scan_active:
+                _, t_state, target_ai_fps = self.get_thermal_status()
+                if t_state == "SLEEP_IDLE" or target_ai_fps <= 0.0:
+                    last_seq = seq
+                    with self._lock:
+                        self._completed_seq = seq
+                        self._result_event.set()
+                    time.sleep(0.15)
+                    continue
 
             last_seq = seq
             t_infer_start = time.monotonic()
-            raw_bbox, conf, det_label, best_hist, best_sim = self._run_raw_inference(
-                frame, demo_bbox, locked_cx, locked_cy, target_hist=target_hist
+            raw_bbox, conf, det_label, best_pair, best_sim, best_op = self._run_raw_inference(
+                frame,
+                demo_bbox,
+                locked_cx,
+                locked_cy,
+                target_pair=target_pair,
+                scan_active=scan_active,
             )
+            if scan_active:
+                self._process_scan_step(frame, raw_bbox, time.monotonic())
             self._apply_inference_output(
                 raw_bbox,
                 conf,
                 det_label,
                 sample_time,
                 seq,
-                best_hist=best_hist,
+                best_pair=best_pair,
                 best_sim=best_sim,
+                best_op=best_op,
             )
 
-            # Dynamic Thermal Guard & Eco Pacing only when real AI model ran
+            # Dynamic Thermal Guard & Eco Pacing on real camera frames
             if demo_bbox is None and self._yolo_model is not None:
                 _, _, target_ai_fps = self.get_thermal_status()
-                min_period = 1.0 / max(1.0, target_ai_fps)
-                elapsed_infer = time.monotonic() - t_infer_start
-                if elapsed_infer < min_period:
-                    time.sleep(min_period - elapsed_infer)
+                if target_ai_fps > 0.0:
+                    min_period = 1.0 / max(0.4, target_ai_fps)
+                    elapsed_infer = time.monotonic() - t_infer_start
+                    if elapsed_infer < min_period:
+                        time.sleep(min_period - elapsed_infer)
 
     def _build_current_result(self, w: int, h: int, now: float) -> DetectionResult:
         with self._lock:
             det_label = self._last_det_label
             last_seen = self._last_seen_time
             raw_visible = self._raw_visible
+            is_locked = (self._target_color_pair is not None) or (
+                self.operator_db.whitelist_only and self.operator_db.count() > 0
+            )
 
             if last_seen is None:
-                return DetectionResult(detected=False, detector_name=det_label)
+                return DetectionResult(
+                    detected=False,
+                    detector_name=det_label,
+                    target_locked=is_locked,
+                )
 
             elapsed_since_seen = max(0.0, now - last_seen)
 
-            # 1. Active detection (and not stale from a hung detector)
             if raw_visible and elapsed_since_seen <= self.cfg.detection_stale_timeout_s:
                 pred_cx, vx = self.cx_filter.predict(
                     now,
@@ -900,18 +1339,20 @@ class PersonTracker:
                     bbox=(sx1, sy1, sx2, sy2),
                     confidence=round(self._last_conf, 2),
                     distance_m=dist_m,
+                    distance_source="CAMERA",
                     detector_name=det_label,
                     vx=round(vx, 2),
                     v_box_height=round(v_bh, 2),
                     occluded=False,
-                    target_locked=self._target_color_hist is not None,
+                    target_locked=is_locked,
                     color_match=self._last_color_match,
                     posture_state=self._last_posture_state,
                     raw_box_height=self._last_raw_bh or bh_int,
+                    operator_id=self._last_op_id,
+                    operator_name=self._last_op_name,
+                    operator_thumb=self._last_op_thumb,
                 )
 
-            # 2. Short occlusion (< target_lost_timeout_s = 0.4s):
-            # Hold and extrapolate previous target state with exponential velocity decay
             if elapsed_since_seen < self.cfg.target_lost_timeout_s:
                 pred_cx, vx = self.cx_filter.predict(
                     now,
@@ -949,17 +1390,20 @@ class PersonTracker:
                     bbox=(sx1, sy1, sx2, sy2),
                     confidence=round(self._last_conf * decay, 2),
                     distance_m=dist_m,
+                    distance_source="CAMERA",
                     detector_name=det_label,
                     vx=round(vx, 2),
                     v_box_height=round(v_bh, 2),
                     occluded=True,
-                    target_locked=self._target_color_hist is not None,
+                    target_locked=is_locked,
                     color_match=self._last_color_match,
                     posture_state=self._last_posture_state,
                     raw_box_height=self._last_raw_bh or bh_int,
+                    operator_id=self._last_op_id,
+                    operator_name=self._last_op_name,
+                    operator_thumb=self._last_op_thumb,
                 )
 
-            # 3. Target lost for >= 0.4s -> reset filters cleanly
             self.cx_filter.reset()
             self.bh_filter.reset()
             self._locked_cx = None
@@ -967,10 +1411,18 @@ class PersonTracker:
             self._locked_bh = None
             self._locked_bw = None
             self._last_raw_bbox = None
-            self._last_torso_hist = None
+            self._last_dual_pair = None
             self._last_color_match = 0.0
             self._last_posture_state = "STANDING"
-            return DetectionResult(detected=False, detector_name=det_label, occluded=False)
+            self._last_op_id = ""
+            self._last_op_name = ""
+            self._last_op_thumb = ""
+            return DetectionResult(
+                detected=False,
+                detector_name=det_label,
+                occluded=False,
+                target_locked=is_locked,
+            )
 
     def detect(
         self,
@@ -978,11 +1430,6 @@ class PersonTracker:
         demo_bbox: Optional[Tuple[int, int, int, int]] = None,
         now: Optional[float] = None,
     ) -> DetectionResult:
-        """
-        Non-blocking 30 FPS entry point: pushes the latest frame into the background daemon
-        worker's 1-slot buffer and immediately returns the Alpha-Beta filtered / extrapolated
-        detection result.
-        """
         if now is None:
             now = time.monotonic()
         h, w = frame.shape[:2]
@@ -996,9 +1443,6 @@ class PersonTracker:
             self._result_event.clear()
         self._frame_event.set()
 
-        # In lightweight Demo Simulator mode or on the very first frame, wait briefly
-        # so synchronous tests observe deterministic results; during real camera YOLOv8n inference
-        # (demo_bbox is None and first frame already processed), never block the 30 FPS loop.
         if demo_bbox is not None or self._completed_seq == 0 or self._yolo_model is None:
             deadline = time.monotonic() + 0.150
             while self._completed_seq < target_seq and time.monotonic() < deadline:
@@ -1020,8 +1464,12 @@ def draw_hud_overlay(
     cfg: CartConfig = CONFIG,
 ) -> np.ndarray:
     """
-    Draws real-time AI bounding box, Ghost Trajectory Arc, safety badges,
-    vertical L/R thrust bars, center crosshair, and PWM/ultrasonic telemetry.
+    Minimalist HUD overlay matching the Nov 30 Web UI:
+      - Vertical deadband guide lines & center crosshair
+      - Left/right vertical edge thrust bars
+      - Ghost trajectory arc when moving
+      - Target bounding box, corner accents, distance vector & safety badges
+    (Top/bottom telemetry pills and STOP stamp are rendered cleanly in HTML/CSS.)
     """
     out = frame.copy()
     h, w = out.shape[:2]
@@ -1029,56 +1477,55 @@ def draw_hud_overlay(
 
     # 1. Center Reference Crosshair & Deadband Vertical Guides
     db = cfg.steer_deadband_px
-    cv2.line(out, (center_x - db, 42), (center_x - db, h - 42), (70, 70, 70), 1, cv2.LINE_AA)
-    cv2.line(out, (center_x + db, 42), (center_x + db, h - 42), (70, 70, 70), 1, cv2.LINE_AA)
+    cv2.line(out, (center_x - db, 42), (center_x - db, h - 42), (80, 80, 80), 1, cv2.LINE_AA)
+    cv2.line(out, (center_x + db, 42), (center_x + db, h - 42), (80, 80, 80), 1, cv2.LINE_AA)
     cv2.drawMarker(
-        out, (center_x, center_y), (160, 160, 160), cv2.MARKER_CROSS, 18, 1, cv2.LINE_AA
+        out, (center_x, center_y), (170, 170, 170), cv2.MARKER_CROSS, 16, 1, cv2.LINE_AA
     )
 
-    # 1b. Ghost Trajectory Arc (Visualizes differential steering & forward drive)
+    # 2. Ghost Trajectory Arc
     net_fwd = max(0.0, float(left_pwm + right_pwm) * 0.5)
     diff_steer = float(left_pwm - right_pwm) * 0.5
     if abs(left_pwm) > 0 or abs(right_pwm) > 0:
         arc_len_px = max(48, min(190, int(48 + (net_fwd / 185.0) * 140)))
         arc_pts = []
         steps = 10
-        base_y = h - 42
+        base_y = h - 32
         for i in range(steps + 1):
             t = i / float(steps)
             px = int(round(center_x + (diff_steer / 135.0) * 140.0 * (t * t)))
             py = int(round(base_y - arc_len_px * t))
-            px = max(18, min(w - 18, px))
+            px = max(24, min(w - 24, px))
             arc_pts.append((px, py))
         arc_color = (80, 230, 100) if net_fwd > 10 else (255, 190, 50)
         pts_arr = np.array(arc_pts, dtype=np.int32).reshape((-1, 1, 2))
         cv2.polylines(out, [pts_arr], False, arc_color, 2, cv2.LINE_AA)
         cv2.circle(out, arc_pts[-1], 4, arc_color, -1, cv2.LINE_AA)
 
-    # 1c. Left & Right Edge Vertical Thrust Bars
-    bar_h_max = 140
-    bar_bottom = h - 48
+    # 3. Left & Right Edge Vertical Thrust Bars (clean dark tracks matching screenshots)
+    bar_h_max = 148
+    bar_bottom = h - 42
     for bx, pwm_val in ((8, left_pwm), (w - 18, right_pwm)):
-        cv2.rectangle(out, (bx, bar_bottom - bar_h_max), (bx + 10, bar_bottom), (35, 40, 50), -1)
+        cv2.rectangle(out, (bx, bar_bottom - bar_h_max), (bx + 10, bar_bottom), (36, 36, 42), -1)
         fill_h = int(round((min(255, abs(pwm_val)) / 255.0) * bar_h_max))
         if fill_h > 0:
-            b_color = (80, 230, 100) if pwm_val >= 0 else (60, 140, 255)
+            b_color = (80, 225, 115) if pwm_val >= 0 else (75, 145, 255)
             cv2.rectangle(out, (bx + 1, bar_bottom - fill_h), (bx + 9, bar_bottom), b_color, -1)
 
-    # 2. Target Person Bounding Box, Distance Vector & Safety Badges
+    # 4. Target Person Bounding Box, Distance Vector & Safety Badges
     if det.detected or (det.occluded and det.box_height > 20):
         x1, y1, x2, y2 = det.bbox
         if det.occluded and not det.detected:
-            box_color = (0, 190, 255)  # Amber-gold during short occlusion hold (<0.4s)
+            box_color = (0, 190, 255)
         elif cfg.target_distance_min_m <= det.distance_m <= cfg.target_distance_max_m:
-            box_color = (80, 230, 100)  # Green: inside 1.0 - 1.5 m sweet spot
+            box_color = (80, 230, 100)
         elif det.distance_m > cfg.target_distance_max_m:
-            box_color = (245, 200, 60)  # Cyan-blue: following forward
+            box_color = (245, 200, 60)
         else:
-            box_color = (60, 140, 255)  # Orange: closer than 1.0 m
+            box_color = (60, 140, 255)
 
         cv2.rectangle(out, (x1, y1), (x2, y2), box_color, 2, cv2.LINE_AA)
 
-        # Corner accents
         clen = min(18, max(4, (x2 - x1) // 4), max(4, (y2 - y1) // 4))
         for px, py, dx, dy in [
             (x1, y1, 1, 1),
@@ -1089,45 +1536,44 @@ def draw_hud_overlay(
             cv2.line(out, (px, py), (px + dx * clen, py), box_color, 3, cv2.LINE_AA)
             cv2.line(out, (px, py), (px, py + dy * clen), box_color, 3, cv2.LINE_AA)
 
-        # Line from frame center to person center (cx, cy)
         cv2.line(out, (center_x, center_y), (det.cx, det.cy), box_color, 2, cv2.LINE_AA)
-        cv2.circle(out, (det.cx, det.cy), 6, (0, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(out, (det.cx, det.cy), 5, (0, 255, 255), -1, cv2.LINE_AA)
 
-        tag = "HOLD" if (det.occluded and not det.detected) else f"PERSON {det.confidence:.0%}"
-        label = f"{tag} | Dist: {det.distance_m:.2f}m | H:{det.box_height}px"
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
-        ly = max(y1 - 8, th + 48)
-        cv2.rectangle(out, (x1, ly - th - 6), (x1 + tw + 10, ly + 4), (20, 24, 30), -1)
+        if det.occluded and not det.detected:
+            tag = "HOLD"
+        elif det.operator_name:
+            tag = f"ID:{det.operator_name.encode('ascii', 'ignore').decode() or 'OP'} {det.confidence:.0%}"
+        else:
+            tag = f"PERSON {det.confidence:.0%}"
+        src_tag = "US" if det.distance_source == "FUSED_US" else "CAM"
+        label = f"{tag} | {det.distance_m:.2f}m ({src_tag})"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)
+        ly = max(y1 - 8, th + 16)
+        cv2.rectangle(out, (x1, ly - th - 6), (x1 + tw + 10, ly + 4), (18, 20, 26), -1)
         cv2.putText(
             out,
             label,
             (x1 + 5, ly - 2),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
+            0.46,
             box_color,
             1,
             cv2.LINE_AA,
         )
 
-        # Active Safety Badges below main label
         badges = []
         if det.target_locked:
-            badges.append(f"[LOCKED {int(round(det.color_match * 100))}%]")
+            badges.append(f"[RE-ID {int(round(det.color_match * 100))}%]")
         if det.posture_state == "CROUCHED":
             badges.append("[CROUCH HOLD]")
         elif det.posture_state == "CLIPPED_NEAR":
             badges.append("[CLIPPED]")
         if "TTC" in status_reason:
             badges.append("[TTC BRAKE]")
-        if det.occluded and not det.detected:
-            if det.cx < 140:
-                badges.append("<<< EXITED LEFT")
-            elif det.cx > w - 140:
-                badges.append("EXITED RIGHT >>>")
         if badges:
             badge_str = " ".join(badges)
-            by_pos = min(h - 46, y2 + 16)
-            cv2.rectangle(out, (x1, by_pos - 14), (x1 + len(badge_str) * 8 + 10, by_pos + 4), (20, 24, 30), -1)
+            by_pos = min(h - 14, y2 + 16)
+            cv2.rectangle(out, (x1, by_pos - 14), (x1 + len(badge_str) * 8 + 10, by_pos + 4), (18, 20, 26), -1)
             cv2.putText(
                 out,
                 badge_str,
@@ -1138,52 +1584,5 @@ def draw_hud_overlay(
                 1,
                 cv2.LINE_AA,
             )
-
-    # 3. Top Telemetry Banner
-    cv2.rectangle(out, (0, 0), (w, 36), (18, 20, 26), -1)
-    mode_color = (
-        (80, 230, 100)
-        if mode == "AUTO"
-        else ((255, 190, 50) if mode == "MANUAL" else (70, 80, 245))
-    )
-    cv2.putText(
-        out,
-        f"MODE: {mode}",
-        (12, 24),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        mode_color,
-        2,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        out,
-        f"AI: {det.detector_name} | CAM: {camera_source} | {fps:.1f} FPS",
-        (145, 23),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.44,
-        (210, 215, 225),
-        1,
-        cv2.LINE_AA,
-    )
-
-    # 4. Bottom Telemetry & Ultrasonic Banner
-    d1, d2, d3, d4 = sensors_cm
-    cv2.rectangle(out, (0, h - 38), (w, h), (18, 20, 26), -1)
-    s_color = (70, 75, 250) if min(d1, d2) < cfg.obstacle_stop_cm else (190, 220, 240)
-    bottom_text = (
-        f"PWM L:{left_pwm:+4d} R:{right_pwm:+4d} | "
-        f"US(cm) FL:{d1:3d} FR:{d2:3d} L:{d3:3d} R:{d4:3d} | {status_reason}"
-    )
-    cv2.putText(
-        out,
-        bottom_text,
-        (10, h - 13),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.43,
-        s_color,
-        1,
-        cv2.LINE_AA,
-    )
 
     return out

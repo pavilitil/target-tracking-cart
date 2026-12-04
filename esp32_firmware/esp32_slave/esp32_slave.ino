@@ -1,25 +1,25 @@
 /**
  * ============================================================================
- * Target Tracking Assistant Cart — ESP32 Low-Level Slave Firmware
+ * Target Tracking Assistant Cart — ESP32 Low-Level Slave Firmware (360° Safety)
  * ============================================================================
  * Hardware:
  *   - MCU: ESP32 DevKit V1 (30-pin)
  *   - Motor Drivers: 2x L298N (ZX-040), 1 driver per side (2 channels paired per board)
  *   - Motors: 4x JGY-370 12V 160 RPM Worm Gear Motors (4WD Differential Drive)
- *   - Safety Sensors: 2x US-025A (Front D1, D2) + 2x HC-SR04 (Side D3, D4)
+ *   - Safety Sensors (360°): 1x US-025A (Front D1, 3.3V) + 3x HC-SR04 (Rear D2, Left D3, Right D4)
  *   - Link to Master (Raspberry Pi 4): USB UART @ 115200 baud (/dev/ttyUSB0)
  *
  * Protocol:
- *   - RX from RPi: <CMD,L_PWM,R_PWM>\n   (L_PWM, R_PWM in range -255..255)
+ *   - RX from RPi: <CMD,L_PWM,R_PWM>\n   or  <CMD,L_PWM,R_PWM,1>\n (bench sensor bypass)
  *   - TX to RPi:   <STAT,D1,D2,D3,D4,STATE>\n
- *     where D1=Front-Left(cm), D2=Front-Right(cm), D3=Left(cm), D4=Right(cm),
- *     STATE = OK | OBSTACLE | WATCHDOG | STOP | SENSOR_ERR
+ *     where D1=Front(cm), D2=Rear(cm), D3=Left(cm), D4=Right(cm),
+ *     STATE = OK | OBSTACLE | WATCHDOG | STOP | SENSOR_ERR | BYPASS
  *
  * Key Features:
  *   - 2 kHz Hardware PWM (optimal switching frequency for bipolar L298N H-bridges)
  *   - Slew-Rate Limiter (smooth acceleration & braking for worm gearboxes)
- *   - Active Front Obstacle Interlock (< 35 cm instant forward block)
- *   - 400 ms Command Watchdog (auto-stops if RPi disconnects or hangs)
+ *   - Dual-Direction Obstacle Interlock: D1 < 35 cm blocks forward, D2 < 35 cm blocks reverse
+ *   - 400 ms Command Watchdog (auto-stops & clears bypass if RPi disconnects or hangs)
  *   - Compatible with both ESP32 Arduino Core v2.x and v3.x
  * ============================================================================
  */
@@ -42,10 +42,13 @@ constexpr uint8_t PIN_R_RPWM = 32;  // Forward PWM -> IN1 + IN3 (jumpered togeth
 constexpr uint8_t PIN_R_LPWM = 33;  // Reverse PWM -> IN2 + IN4 (jumpered together)
 constexpr uint8_t PIN_R_EN   = 13;  // Enable -> ENA + ENB (remove stock jumpers, tie together)
 
-// 4x Ultrasonic Sensors: D1/D2 = US-025A (3.3V direct), D3/D4 = HC-SR04 (5V + 2kOhm series on ECHO)
+// 4x 360° Ultrasonic Sensors:
+//   0 = Front (D1 · US-025A, 3.3V direct)
+//   1 = Rear  (D2 · HC-SR04, 5V + 2kOhm series on ECHO)
+//   2 = Left  (D3 · HC-SR04, 5V + 2kOhm series on ECHO)
+//   3 = Right (D4 · HC-SR04, 5V + 2kOhm series on ECHO)
 constexpr uint8_t NUM_SENSORS = 4;
 
-// Index: 0 = Front-Left (D1), 1 = Front-Right (D2), 2 = Left (D3), 3 = Right (D4)
 constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 17, 18, 19};
 constexpr uint8_t ECHO_PINS[NUM_SENSORS] = {34, 35, 36, 39}; // Input-only GPIOs
 
@@ -65,15 +68,15 @@ constexpr float    SLEW_DECEL_PER_STEP = 10.0f;// ~1000 PWM/sec (~0.25s smooth s
 constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/watchdog
 
 // Safety & Timing Thresholds
-constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward motion if D1 or D2 < 35 cm
+constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward (D1 < 35) & reverse (D2 < 35)
 constexpr uint16_t MAX_DISTANCE_CM    = 400;   // Sensor cap when no echo returned
 constexpr uint32_t PULSE_TIMEOUT_US   = 18000; // ~300 cm max wait (18 ms) to keep loop fast
 constexpr uint32_t WATCHDOG_TIMEOUT_MS = 400;  // Stop motors if no command for > 400 ms
-constexpr uint32_t SENSOR_INTERVAL_MS = 25;    // Read one HC-SR04 every 25 ms
+constexpr uint32_t SENSOR_INTERVAL_MS = 25;    // Read one ultrasonic sensor every 25 ms
 constexpr uint32_t TELEMETRY_PERIOD_MS = 50;   // Send <STAT,...> at 20 Hz
 constexpr uint8_t  SENSOR_FAULT_MISSES = 8;    // Consecutive triggers with no ECHO rising edge -> fault
 
-// Orthogonal trigger order: FL(0) -> L(2) -> FR(1) -> R(3) (50 ms between front sensors)
+// Orthogonal trigger order: Front(0) -> Left(2) -> Rear(1) -> Right(3)
 constexpr uint8_t  SENSOR_ORDER[NUM_SENSORS] = {0, 2, 1, 3};
 
 // LEDC Channel definitions (for ESP32 Core v2.x compatibility)
@@ -105,6 +108,7 @@ uint32_t lastTelemTimeMs   = 0;
 
 bool     watchdogTripped   = true;
 bool     obstacleBlocked   = false;
+bool     sensorBypass      = false;
 
 char     rxBuf[48];
 uint8_t  rxIdx             = 0;
@@ -153,7 +157,6 @@ void setDriversEnabled(bool enabled) {
 void applySingleMotorPWM(int16_t pwm, uint8_t rpwmPin, uint8_t rpwmCh, uint8_t lpwmPin, uint8_t lpwmCh) {
   pwm = constrain(pwm, -MAX_PWM, MAX_PWM);
 
-  // Deadband elimination to avoid humming on JGY-370 worm gear motors
   if (abs(pwm) < MIN_STARTING_PWM) {
     writePWMChannel(rpwmPin, rpwmCh, 0);
     writePWMChannel(lpwmPin, lpwmCh, 0);
@@ -179,7 +182,6 @@ float slewStep(float currentVal, float targetVal, bool emergencyBrake) {
   if (emergencyBrake) {
     maxStep = SLEW_ESTOP_PER_STEP;
   } else if (fabs(targetVal) < fabs(currentVal) || (targetVal * currentVal < 0.0f)) {
-    // Decelerating or reversing direction -> use faster deceleration ramp
     maxStep = SLEW_DECEL_PER_STEP;
   }
 
@@ -194,42 +196,58 @@ float slewStep(float currentVal, float targetVal, bool emergencyBrake) {
 void updateMotors() {
   uint32_t now = millis();
 
-  // 1. Check Watchdog (400 ms timeout)
+  // 1. Check Watchdog (400 ms timeout) — always clears sensorBypass on disconnect
   if (now - lastCmdTimeMs > WATCHDOG_TIMEOUT_MS) {
     watchdogTripped = true;
+    sensorBypass    = false;
     targetLeftPWM   = 0;
     targetRightPWM  = 0;
   } else {
     watchdogTripped = false;
   }
 
-  // 2. Check Front Ultrasonic Sensors (D1 = index 0, D2 = index 1) & Front Sensor Health
-  bool frontObstacle = (distancesCm[0] < OBSTACLE_STOP_CM) || (distancesCm[1] < OBSTACLE_STOP_CM);
-  sensorFault = (missedRiseCount[0] >= SENSOR_FAULT_MISSES) || (missedRiseCount[1] >= SENSOR_FAULT_MISSES);
+  // 2. Check 360° Front (D1 = index 0) & Rear (D2 = index 1) Safety Interlocks
+  bool frontObstacle = (distancesCm[0] < OBSTACLE_STOP_CM);
+  bool rearObstacle  = (distancesCm[1] < OBSTACLE_STOP_CM);
+  bool frontFault    = (missedRiseCount[0] >= SENSOR_FAULT_MISSES);
+  bool rearFault     = (missedRiseCount[1] >= SENSOR_FAULT_MISSES);
 
   int16_t effectiveLeftTarget  = targetLeftPWM;
   int16_t effectiveRightTarget = targetRightPWM;
 
-  // Clamp any positive wheel target when front obstacle < 35 cm or front sensor disconnected
-  // Allows safe reversing or spot-turn negative wheel motion away from the obstacle
-  if (frontObstacle || sensorFault) {
-    obstacleBlocked = frontObstacle;
-    if (effectiveLeftTarget > 0)  effectiveLeftTarget  = 0;
-    if (effectiveRightTarget > 0) effectiveRightTarget = 0;
-  } else {
+  if (sensorBypass) {
+    sensorFault     = false;
     obstacleBlocked = false;
+  } else {
+    sensorFault = frontFault || rearFault;
+    bool blockedNow = false;
+
+    // Front obstacle or front sensor fault -> block forward (+) wheel motion
+    if (frontObstacle || frontFault) {
+      if (frontObstacle) blockedNow = true;
+      if (effectiveLeftTarget > 0)  effectiveLeftTarget  = 0;
+      if (effectiveRightTarget > 0) effectiveRightTarget = 0;
+    }
+
+    // Rear obstacle or rear sensor fault -> block reverse (-) wheel motion
+    if (rearObstacle || rearFault) {
+      if (rearObstacle) blockedNow = true;
+      if (effectiveLeftTarget < 0)  effectiveLeftTarget  = 0;
+      if (effectiveRightTarget < 0) effectiveRightTarget = 0;
+    }
+
+    obstacleBlocked = blockedNow;
   }
 
   bool emergencyRamp = watchdogTripped || obstacleBlocked || sensorFault;
 
-  // 3. Apply Slew-Rate Limiting (uses SLEW_ESTOP_PER_STEP = 45.0f on emergency without mechanical shock)
+  // 3. Apply Slew-Rate Limiting
   currentLeftPWM  = slewStep(currentLeftPWM,  static_cast<float>(effectiveLeftTarget),  emergencyRamp);
   currentRightPWM = slewStep(currentRightPWM, static_cast<float>(effectiveRightTarget), emergencyRamp);
 
   int16_t outL = static_cast<int16_t>(roundf(currentLeftPWM));
   int16_t outR = static_cast<int16_t>(roundf(currentRightPWM));
 
-  // Disable BTS7960 H-bridges at watchdog standstill to save idle current & heat
   bool driversActive = !(watchdogTripped && abs(outL) < MIN_STARTING_PWM && abs(outR) < MIN_STARTING_PWM);
   setDriversEnabled(driversActive);
   applySingleMotorPWM(outL, PIN_L_RPWM, CH_L_RPWM, PIN_L_LPWM, CH_L_LPWM);
@@ -237,7 +255,7 @@ void updateMotors() {
 }
 
 // ============================================================================
-// 6. ULTRASONIC SENSORS (4x HC-SR04 Non-Blocking Interrupt Sequencer)
+// 6. ULTRASONIC SENSORS (4x 360° Non-Blocking Interrupt Sequencer)
 // ============================================================================
 portMUX_TYPE      echoMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t echoRiseUs[NUM_SENSORS]     = {0, 0, 0, 0};
@@ -266,7 +284,6 @@ void IRAM_ATTR isrEcho2() { onEchoChange(2); }
 void IRAM_ATTR isrEcho3() { onEchoChange(3); }
 
 void updateNextSensor() {
-  // 1. Collect result from the previous sensor trigger (0 us blocking delay!)
   bool gotReady = false;
   bool gotRise = false;
   uint32_t dur = 0;
@@ -301,10 +318,8 @@ void updateNextSensor() {
       confirmHits[currentSensorIdx]++;
     }
     if (confirmHits[currentSensorIdx] == 1) {
-      // First reading < 35 cm: hold old distance and re-ping SAME sensor in next 25 ms slot
       priorityRePing = true;
     } else {
-      // Confirmed in 2 consecutive readings (within 25 ms): latch obstacle immediately
       distancesCm[currentSensorIdx] = rawCm;
       priorityRePing = false;
     }
@@ -318,7 +333,6 @@ void updateNextSensor() {
     }
   }
 
-  // 2. Select next sensor (re-ping same sensor if priorityRePing, else orthogonal order)
   if (!priorityRePing) {
     orderPos = (orderPos + 1) % NUM_SENSORS;
     currentSensorIdx = SENSOR_ORDER[orderPos];
@@ -338,11 +352,10 @@ void updateNextSensor() {
 
 // ============================================================================
 // 7. ZERO-ALLOCATION UART PROTOCOL PARSER & TELEMETRY SENDER
-//    Command:   <CMD,L_PWM,R_PWM>\n
+//    Command:   <CMD,L_PWM,R_PWM>\n  or  <CMD,L_PWM,R_PWM,1>\n (bypass)
 //    Telemetry: <STAT,D1,D2,D3,D4,STATE>\n
 // ============================================================================
 void parseCommandFrame(const char* frame) {
-  // Expected content inside '<' and '>': "CMD,L_PWM,R_PWM"
   if (strncmp(frame, "CMD,", 4) != 0) {
     return;
   }
@@ -355,12 +368,25 @@ void parseCommandFrame(const char* frame) {
 
   char* endPtr2 = nullptr;
   long rVal = strtol(endPtr1 + 1, &endPtr2, 10);
-  if (endPtr2 == (endPtr1 + 1) || *endPtr2 != '\0') {
+  if (endPtr2 == (endPtr1 + 1)) {
+    return;
+  }
+
+  bool parsedBypass = false;
+  if (*endPtr2 == ',') {
+    char* endPtr3 = nullptr;
+    long bVal = strtol(endPtr2 + 1, &endPtr3, 10);
+    if (endPtr3 == (endPtr2 + 1) || *endPtr3 != '\0') {
+      return;
+    }
+    parsedBypass = (bVal == 1);
+  } else if (*endPtr2 != '\0') {
     return;
   }
 
   targetLeftPWM  = constrain(static_cast<int16_t>(lVal), -MAX_PWM, MAX_PWM);
   targetRightPWM = constrain(static_cast<int16_t>(rVal), -MAX_PWM, MAX_PWM);
+  sensorBypass   = parsedBypass;
   lastCmdTimeMs  = millis();
 }
 
@@ -382,7 +408,7 @@ void pollSerialInput() {
       if (rxIdx < sizeof(rxBuf) - 1) {
         rxBuf[rxIdx++] = c;
       } else {
-        rxIdx = 0; // Prevent buffer overflow on corrupted stream
+        rxIdx = 0;
         rxInFrame = false;
       }
     }
@@ -391,12 +417,14 @@ void pollSerialInput() {
 
 void sendTelemetry() {
   const char* stateStr = "OK";
-  if (sensorFault) {
+  if (watchdogTripped) {
+    stateStr = "WATCHDOG";
+  } else if (sensorBypass) {
+    stateStr = "BYPASS";
+  } else if (sensorFault) {
     stateStr = "SENSOR_ERR";
   } else if (obstacleBlocked) {
     stateStr = "OBSTACLE";
-  } else if (watchdogTripped) {
-    stateStr = "WATCHDOG";
   } else if (targetLeftPWM == 0 && targetRightPWM == 0 &&
              abs(static_cast<int>(currentLeftPWM)) < MIN_STARTING_PWM &&
              abs(static_cast<int>(currentRightPWM)) < MIN_STARTING_PWM) {
@@ -422,19 +450,16 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   currentSensorIdx = SENSOR_ORDER[0];
 
-  // Configure BTS7960 Enable pins (keep LOW during initialization)
   pinMode(PIN_L_EN, OUTPUT);
   pinMode(PIN_R_EN, OUTPUT);
   setDriversEnabled(false);
 
-  // Configure 20 kHz PWM channels
   setupPWM();
   writePWMChannel(PIN_L_RPWM, CH_L_RPWM, 0);
   writePWMChannel(PIN_L_LPWM, CH_L_LPWM, 0);
   writePWMChannel(PIN_R_RPWM, CH_R_RPWM, 0);
   writePWMChannel(PIN_R_LPWM, CH_R_LPWM, 0);
 
-  // Configure 4x HC-SR04 Ultrasonic Sensor pins with non-blocking interrupts
   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
     pinMode(TRIG_PINS[i], OUTPUT);
     digitalWrite(TRIG_PINS[i], LOW);
@@ -450,27 +475,22 @@ void setup() {
 }
 
 void loop() {
-  // 1. Read incoming UART commands immediately
   pollSerialInput();
 
   uint32_t now = millis();
 
-  // 2. Round-robin HC-SR04 measurement (every 25 ms -> 10 Hz per sensor)
   if (now - lastSensorTimeMs >= SENSOR_INTERVAL_MS) {
     lastSensorTimeMs = now;
     updateNextSensor();
   }
 
-  // 3. Motor Slew-Rate, Safety & Watchdog loop (100 Hz / every 10 ms)
   if (now - lastControlTimeMs >= CONTROL_LOOP_MS) {
     lastControlTimeMs = now;
     updateMotors();
   }
 
-  // 4. Send Telemetry frame to Raspberry Pi (20 Hz / every 50 ms)
   if (now - lastTelemTimeMs >= TELEMETRY_PERIOD_MS) {
     lastTelemTimeMs = now;
     sendTelemetry();
   }
 }
-

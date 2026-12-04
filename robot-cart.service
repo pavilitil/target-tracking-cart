@@ -1,0 +1,20 @@
+[Unit]
+Description=Target Tracking Assistant Cart (RPi4 Master + Flask Web UI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/target-tracking-cart
+Environment=OMP_NUM_THREADS=2
+Environment=OMP_WAIT_POLICY=PASSIVE
+Environment=GOMP_SPINCOUNT=0
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+ExecStart=/home/pi/target-tracking-cart/run.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

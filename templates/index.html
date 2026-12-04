@@ -1,298 +1,546 @@
 <!DOCTYPE html>
 <html lang="uk">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Target Tracking Assistant Cart — Панель керування</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0d1117">
+  <title>Візок — Керування</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <!-- TOP NAVIGATION BAR -->
   <header class="top-bar">
-    <div class="brand">
-      <span class="status-dot" id="conn-dot"></span>
+    <div class="brand-block">
+      <span class="status-dot ok" id="header-dot"></span>
       <div>
-        <h1>Target Tracking Cart</h1>
-        <p class="subtitle" id="sub-status">Ініціалізація RPi4 ↔ ESP32...</p>
+        <div class="brand-title">Візок</div>
+        <div class="brand-sub" id="header-subtitle">Зупинено</div>
       </div>
     </div>
-    <div class="badges">
-      <button type="button" class="top-estop-btn" onclick="setMode('STOP')">🛑 СТОП</button>
-      <button type="button" class="badge audio-btn" id="btn-audio-toggle" onclick="toggleAudioAlarm()" title="Звукові сповіщення">🔊</button>
-      <span class="badge" id="badge-temp">CPU: --°C</span>
-      <span class="badge" id="badge-uart">UART: SIM</span>
-      <span class="badge" id="badge-fps">30 FPS</span>
+
+    <nav class="tab-switcher" role="tablist">
+      <button type="button" class="tab-btn active" data-tab="control" onclick="switchTab('control')">Пульт</button>
+      <button type="button" class="tab-btn" data-tab="sensors" onclick="switchTab('sensors')">Датчики</button>
+      <button type="button" class="tab-btn" data-tab="system" onclick="switchTab('system')">Система</button>
+    </nav>
+
+    <div class="top-actions">
+      <span class="pill-badge ok" id="badge-esp">ESP SIM</span>
+      <span class="pill-badge warn" id="badge-cpu">--°C</span>
+      <button type="button" class="icon-btn active" id="btn-video-toggle" onclick="toggleVideoStream()" title="Пауза/відновлення відео">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/>
+        </svg>
+      </button>
+      <button type="button" class="icon-btn" id="btn-audio-toggle" onclick="toggleAudioAlarm()" title="Звукові сповіщення">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/>
+        </svg>
+      </button>
+      <button type="button" class="estop-btn" onclick="setMode('STOP')">СТОП</button>
     </div>
   </header>
 
-  <div class="undervoltage-banner" id="undervoltage-banner" style="display: none;">
-    ⚡ УВАГА: Низька напруга живлення 5V (&lt; 4.63V) — тяга двигунів обмежена на 35%!
-  </div>
-
-  <main class="dashboard">
-    <!-- 1. Live MJPEG Stream & Mode Switcher -->
-    <section class="card video-card">
-      <div class="video-wrapper">
-        <img id="video-stream" src="{{ url_for('video_feed') }}" alt="MJPEG Live Video Stream" />
-        <div class="video-overlay-pill" id="dist-pill">Дистанція: -- м</div>
-      </div>
-
-      <!-- Mode Selector: AUTO AI / MANUAL / STOP -->
-      <div class="mode-switcher">
-        <button class="mode-btn" id="btn-mode-auto" onclick="setMode('AUTO')">
-          <span class="mode-icon">🤖</span>
-          <span>AUTO AI</span>
-        </button>
-        <button class="mode-btn" id="btn-mode-manual" onclick="setMode('MANUAL')">
-          <span class="mode-icon">🕹️</span>
-          <span>MANUAL</span>
-        </button>
-        <button class="mode-btn mode-stop active" id="btn-mode-stop" onclick="setMode('STOP')">
-          <span class="mode-icon">🛑</span>
-          <span>STOP</span>
-        </button>
-      </div>
-
-      <!-- Quick Operator Actions right below video -->
-      <div class="quick-actions-row">
-        <button type="button" class="quick-btn" id="btn-lock-target" onclick="toggleTargetLock()">
-          🎯 Зафіксувати мене
-        </button>
-        <button type="button" class="quick-btn" id="btn-calib-dist" onclick="calibrateDistance125()">
-          📏 Калібрувати 1.25 м
-        </button>
-      </div>
-    </section>
-
-    <!-- 2. 4x HC-SR04 Ultrasonic Sensors & Motor PWM Telemetry -->
-    <section class="card sensors-card">
-      <div class="card-header">
-        <h2>Датчики безпеки HC-SR04 (Поріг стопу &lt; 35 см)</h2>
-        <span class="state-chip" id="esp-state-chip">ESP32: OK</span>
-      </div>
-
-      <div class="us-grid">
-        <div class="us-box" id="us-box-d1">
-          <div class="us-title">D1 Передіній Лівий</div>
-          <div class="us-value"><span id="val-d1">--</span> см</div>
-          <div class="us-bar"><div class="us-fill" id="bar-d1"></div></div>
-        </div>
-        <div class="us-box" id="us-box-d2">
-          <div class="us-title">D2 Передній Правий</div>
-          <div class="us-value"><span id="val-d2">--</span> см</div>
-          <div class="us-bar"><div class="us-fill" id="bar-d2"></div></div>
-        </div>
-        <div class="us-box" id="us-box-d3">
-          <div class="us-title">D3 Лівий Боковий</div>
-          <div class="us-value"><span id="val-d3">--</span> см</div>
-          <div class="us-bar"><div class="us-fill" id="bar-d3"></div></div>
-        </div>
-        <div class="us-box" id="us-box-d4">
-          <div class="us-title">D4 Правий Боковий</div>
-          <div class="us-value"><span id="val-d4">--</span> см</div>
-          <div class="us-bar"><div class="us-fill" id="bar-d4"></div></div>
-        </div>
-      </div>
-
-      <!-- Left & Right Motor PWM Indicators -->
-      <div class="pwm-section">
-        <div class="pwm-row">
-          <span class="pwm-label">Лівий мотор (L_PWM)</span>
-          <span class="pwm-num" id="val-lpwm">0</span>
-        </div>
-        <div class="pwm-track">
-          <div class="pwm-center-mark"></div>
-          <div class="pwm-bar" id="bar-lpwm"></div>
-        </div>
-
-        <div class="pwm-row">
-          <span class="pwm-label">Правий мотор (R_PWM)</span>
-          <span class="pwm-num" id="val-rpwm">0</span>
-        </div>
-        <div class="pwm-track">
-          <div class="pwm-center-mark"></div>
-          <div class="pwm-bar" id="bar-rpwm"></div>
-        </div>
-
-        <div class="uart-frame-box">
-          <span>UART TX: <code id="val-uart-tx">&lt;CMD,0,0&gt;</code></span>
-          <span id="val-status-reason">IDLE</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- 3. Manual Control Joystick & D-Pad -->
-    <section class="card manual-card">
-      <div class="card-header">
-        <h2>Ручне керування (MANUAL)</h2>
-        <span class="hint">Сенсорний джойстик або кнопки</span>
-      </div>
-
-      <div class="manual-controls-layout">
-        <!-- Touch Virtual Joystick -->
-        <div class="joystick-zone" id="joystick-zone">
-          <div class="joystick-base" id="joystick-base">
-            <div class="joystick-Crosshair-h"></div>
-            <div class="joystick-Crosshair-v"></div>
-            <div class="joystick-stick" id="joystick-stick"></div>
+  <main class="app-main">
+    <!-- ================================================================ -->
+    <!-- TAB 1: ПУЛЬТ (CONTROL)                                           -->
+    <!-- ================================================================ -->
+    <section class="tab-view active" id="tab-control">
+      <div class="control-grid">
+        <!-- Left column: Video + 4-sensor strip + Mode Switcher -->
+        <div class="video-column">
+          <div class="video-stage">
+            <img id="video-stream" src="/video_feed" alt="Камера OV5647">
+            <div class="video-paused-mask hidden" id="video-paused-mask">Відео на паузі (економія CPU)</div>
+            <div class="hud-pill top-left" id="hud-target-pill">Ціль не в кадрі</div>
+            <div class="hud-pill top-right" id="hud-fps-pill">-- FPS</div>
+            <div class="stop-stamp" id="hud-stop-stamp">STOP</div>
+            <div class="scan-banner hidden" id="hud-scan-banner">Сканування 360°...</div>
           </div>
-        </div>
 
-        <!-- D-Pad Buttons for precise step maneuvers -->
-        <div class="dpad-grid">
-          <div></div>
-          <button class="dpad-btn" data-x="0" data-y="1">▲ Вперед</button>
-          <div></div>
-          <button class="dpad-btn" data-x="-0.85" data-y="0">◄ Вліво</button>
-          <button class="dpad-btn dpad-stop" data-x="0" data-y="0">■ СТОП</button>
-          <button class="dpad-btn" data-x="0.85" data-y="0">Вправо ►</button>
-          <div></div>
-          <button class="dpad-btn" data-x="0" data-y="-0.75">▼ Назад</button>
-          <div></div>
-        </div>
-      </div>
-
-      <div class="slider-group">
-        <label for="manual-speed-limit">Обмеження ШІМ у ручному режимі: <strong id="lbl-speed-limit">190</strong> / 255</label>
-        <input type="range" id="manual-speed-limit" min="70" max="255" value="190" />
-      </div>
-    </section>
-
-    <!-- 4. AI Tracking Metrics & Interactive Demo Controls -->
-    <section class="card ai-card">
-      <div class="card-header">
-        <h2>ШІ-Трекінг та ПІД-регулятори (1.0–1.5 м)</h2>
-        <span class="state-chip" id="ai-det-chip">ЦІЛЬ АКТИВНА</span>
-      </div>
-
-      <div class="metrics-grid">
-        <div class="metric-item">
-          <span class="m-label">Центр цілі (cx, cy)</span>
-          <span class="m-val" id="val-cx-cy">320, 240</span>
-        </div>
-        <div class="metric-item">
-          <span class="m-label">Висота рамки (box_h)</span>
-          <span class="m-val"><span id="val-box-h">280</span> px</span>
-        </div>
-        <div class="metric-item">
-          <span class="m-label">Оцінка дистанції</span>
-          <span class="m-val"><span id="val-dist-m">1.25</span> м</span>
-        </div>
-        <div class="metric-item">
-          <span class="m-label">Похибка (ex / eh)</span>
-          <span class="m-val" id="val-pid-err">0 / 0</span>
-        </div>
-      </div>
-
-      <!-- Collapsible Engineering Drawer (PID, Motor Trim & Camera Orientation -> settings.json) -->
-      <details class="engineer-drawer" id="pid-tuning-panel">
-        <summary>⚙️ Інженерні налаштування (ПІД, Тримування, Камера)</summary>
-        <div class="pid-tuning-panel">
-          <div class="pid-panel-header">
-            <h3>Коефіцієнти ПІД та калібрування (settings.json)</h3>
-            <span class="pid-save-status" id="pid-save-status"></span>
-          </div>
-          <div class="pid-inputs-grid">
-            <label class="pid-field">
-              <span>Steer Kp</span>
-              <input type="number" id="input-steer-kp" step="0.005" min="0" max="10" value="0.42" />
-            </label>
-            <label class="pid-field">
-              <span>Steer Ki</span>
-              <input type="number" id="input-steer-ki" step="0.001" min="0" max="10" value="0.015" />
-            </label>
-            <label class="pid-field">
-              <span>Steer Kd</span>
-              <input type="number" id="input-steer-kd" step="0.005" min="0" max="10" value="0.085" />
-            </label>
-            <label class="pid-field">
-              <span>Speed Kp</span>
-              <input type="number" id="input-speed-kp" step="0.01" min="0" max="10" value="0.90" />
-            </label>
-            <label class="pid-field">
-              <span>Speed Ki</span>
-              <input type="number" id="input-speed-ki" step="0.001" min="0" max="10" value="0.020" />
-            </label>
-            <label class="pid-field">
-              <span>Speed Kd</span>
-              <input type="number" id="input-speed-kd" step="0.005" min="0" max="10" value="0.140" />
-            </label>
-          </div>
-          <div class="pid-inputs-grid pid-extra-grid">
-            <label class="pid-field">
-              <span>Ціль висоти (px)</span>
-              <input type="number" id="input-target-bh" step="5" min="120" max="440" value="280" />
-            </label>
-            <label class="pid-field">
-              <span>Константа K</span>
-              <input type="number" id="input-calib-k" step="5" min="100" max="1000" value="350" />
-            </label>
-            <label class="pid-field">
-              <span>Баланс бортів (trim)</span>
-              <input type="number" id="input-motor-trim" step="0.01" min="-0.25" max="0.25" value="0" />
-            </label>
-          </div>
-          <div class="calib-checks-grid">
-            <label class="chk-label"><input type="checkbox" id="chk-inv-left" /> Інверсія лівого мотора</label>
-            <label class="chk-label"><input type="checkbox" id="chk-inv-right" /> Інверсія правого мотора</label>
-            <label class="chk-label"><input type="checkbox" id="chk-cam-hflip" /> Дзеркало камери (H-Flip)</label>
-            <label class="chk-label"><input type="checkbox" id="chk-cam-vflip" /> Переворот камери (V-Flip)</label>
-          </div>
-          <div class="pid-actions-row">
-            <button type="button" class="pid-save-btn" id="btn-save-pid" onclick="savePidSettings()">
-              Зберегти налаштування
-            </button>
-          </div>
-        </div>
-      </details>
-
-      <!-- Collapsible Diagnostics Checklist & Live Event Console -->
-      <details class="engineer-drawer diag-drawer" id="diag-console-panel">
-        <summary>📋 Діагностика етапів та лог подій</summary>
-        <div class="diag-body">
-          <div class="diag-stages-list" id="diag-stages"></div>
-          <div class="diag-toolbar">
-            <span class="hint">Останні події (RAM)</span>
-            <div class="diag-toolbar-btns">
-              <button type="button" class="chip-btn" onclick="refreshDiagnostics()">🔄 Оновити</button>
-              <button type="button" class="chip-btn" id="btn-copy-log" onclick="copyDiagnosticsLog()">📋 Копіювати</button>
-              <button type="button" class="chip-btn" onclick="clearDiagnosticsLog()">🧹 Очистити</button>
+          <!-- Compact 4-Sensor Strip: Ліво | Перед | Зад | Право -->
+          <div class="sensor-strip">
+            <div class="strip-cell" id="strip-cell-d3">
+              <span class="strip-label">Ліво</span>
+              <span class="strip-val" id="strip-d3">--</span>
+            </div>
+            <div class="strip-cell" id="strip-cell-d1">
+              <span class="strip-label">Перед</span>
+              <span class="strip-val" id="strip-d1">--</span>
+            </div>
+            <div class="strip-cell" id="strip-cell-d2">
+              <span class="strip-label">Зад</span>
+              <span class="strip-val" id="strip-d2">--</span>
+            </div>
+            <div class="strip-cell" id="strip-cell-d4">
+              <span class="strip-label">Право</span>
+              <span class="strip-val" id="strip-d4">--</span>
             </div>
           </div>
-          <div class="diag-log-box" id="diag-log-box">Натисніть «Оновити» або зачекайте 1 с...</div>
-        </div>
-      </details>
 
-      <!-- Demo Simulation Testbench -->
-      <div class="demo-panel" id="demo-panel">
-        <h3>Тестовий стенд симуляції</h3>
-        <div id="demo-camera-controls">
-          <div class="demo-toggles">
-            <button class="chip-btn active" id="btn-demo-auto" onclick="toggleDemoAuto()">Авто-рух людини: УВІМК</button>
-            <button class="chip-btn" id="btn-demo-vis" onclick="toggleDemoPerson()">Людина в кадрі: ТАК</button>
-          </div>
-          <div class="slider-group">
-            <label>Горизонтальне положення людини (cx): <strong id="lbl-demo-x">50%</strong></label>
-            <input type="range" id="slider-demo-x" min="10" max="90" value="50" oninput="onDemoSliderChange()" />
-          </div>
-          <div class="slider-group">
-            <label>Дистанція до людини (м): <strong id="lbl-demo-dist">1.35 м</strong></label>
-            <input type="range" id="slider-demo-dist" min="80" max="240" value="135" oninput="onDemoSliderChange()" />
+          <!-- Primary 3-Mode Bar -->
+          <div class="mode-bar">
+            <button type="button" class="mode-btn" id="btn-mode-auto" onclick="setMode('AUTO')">Авто</button>
+            <button type="button" class="mode-btn" id="btn-mode-manual" onclick="setMode('MANUAL')">Ручний</button>
+            <button type="button" class="mode-btn active-stop" id="btn-mode-stop" onclick="setMode('STOP')">Стоп</button>
           </div>
         </div>
-        <div id="demo-us-controls">
-          <p class="hint" style="margin: 6px 0;">Симуляція перешкод HC-SR04 (поки ESP32 не підключена):</p>
-          <div class="demo-toggles">
-            <button class="chip-btn active" id="btn-us-clear" onclick="setUsPreset('clear')">Чисто 150см</button>
-            <button class="chip-btn" id="btn-us-slow" onclick="setUsPreset('slowdown')">Сповільнення 55см</button>
-            <button class="chip-btn" id="btn-us-left" onclick="setUsPreset('side_left')">Стіна зліва 26см</button>
-            <button class="chip-btn warn" id="btn-us-stop" onclick="setUsPreset('stop')">Стоп &lt;35см</button>
+
+        <!-- Right column: Contextual Panel (MANUAL / AUTO / STOP) -->
+        <div class="side-panel">
+          <!-- MANUAL PANEL -->
+          <div class="mode-panel hidden" id="panel-manual">
+            <div class="manual-topbar">
+              <div class="limit-group">
+                <span class="muted-label">Ліміт</span>
+                <div class="seg-group">
+                  <button type="button" class="seg-btn" data-limit="102" onclick="setPowerLimit(102)">40%</button>
+                  <button type="button" class="seg-btn" data-limit="178" onclick="setPowerLimit(178)">70%</button>
+                  <button type="button" class="seg-btn active" data-limit="255" onclick="setPowerLimit(255)">100%</button>
+                </div>
+              </div>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" id="btn-style-joy" onclick="setManualStyle('joystick')">Джойстик</button>
+                <button type="button" class="seg-btn" id="btn-style-dpad" onclick="setManualStyle('dpad')">Кнопки</button>
+              </div>
+            </div>
+
+            <div class="manual-stage">
+              <!-- Analog Joystick -->
+              <div class="joystick-wrap" id="manual-joystick-wrap">
+                <div class="joystick-zone" id="joystick-zone">
+                  <div class="joystick-inner-ring"></div>
+                  <div class="joy-tick top"></div>
+                  <div class="joy-tick bottom"></div>
+                  <div class="joy-tick left"></div>
+                  <div class="joy-tick right"></div>
+                  <div class="joystick-knob" id="joystick-knob"></div>
+                </div>
+              </div>
+
+              <!-- 4-Way Button Pad -->
+              <div class="dpad-wrap hidden" id="manual-dpad-wrap">
+                <div class="dpad-grid">
+                  <div></div>
+                  <button type="button" class="dpad-btn" data-x="0" data-y="1" aria-label="Вперед">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="18 15 12 9 6 15"/></svg>
+                  </button>
+                  <div></div>
+                  <button type="button" class="dpad-btn" data-x="-0.85" data-y="0" aria-label="Вліво">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg>
+                  </button>
+                  <div></div>
+                  <button type="button" class="dpad-btn" data-x="0.85" data-y="0" aria-label="Вправо">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>
+                  </button>
+                  <div></div>
+                  <button type="button" class="dpad-btn" data-x="0" data-y="-1" aria-label="Назад">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                  <div></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="manual-footer">
+              <span class="mono-small" id="manual-pwm-readout">Л 0% / П 0%</span>
+              <span class="muted-small">WASD / Стрілки · Пробіл — Стоп</span>
+            </div>
+
+            <div class="action-pair">
+              <button type="button" class="btn-outline" id="btn-manual-lock" onclick="toggleTargetLock()">Зафіксувати оператора</button>
+              <button type="button" class="btn-outline" onclick="calibrateDistance125()">Калібрувати 1.25 м</button>
+            </div>
           </div>
+
+          <!-- AUTO PANEL -->
+          <div class="mode-panel hidden" id="panel-auto">
+            <div class="operator-card">
+              <div class="op-avatar" id="auto-op-avatar">
+                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <circle cx="12" cy="8" r="4"/><path d="M5 20c0-3.8 3.1-6 7-6s7 2.2 7 6"/>
+                </svg>
+              </div>
+              <div class="op-card-info">
+                <div class="op-card-title" id="auto-op-title">Очікування цілі</div>
+                <div class="op-card-sub" id="auto-op-sub">Ціль втрачено — зупинка</div>
+                <span class="dist-chip" id="auto-op-dist">-- м</span>
+              </div>
+            </div>
+
+            <div class="motor-bars-card">
+              <div class="mbar-row">
+                <div class="mbar-head"><span>Лівий мотор</span><span class="mono-small" id="auto-l-pct">0%</span></div>
+                <div class="mbar-track"><div class="mbar-center"></div><div class="mbar-fill" id="auto-l-fill"></div></div>
+              </div>
+              <div class="mbar-row">
+                <div class="mbar-head"><span>Правий мотор</span><span class="mono-small" id="auto-r-pct">0%</span></div>
+                <div class="mbar-track"><div class="mbar-center"></div><div class="mbar-fill" id="auto-r-fill"></div></div>
+              </div>
+            </div>
+
+            <div class="action-pair">
+              <button type="button" class="btn-primary-white" id="btn-auto-lock" onclick="toggleTargetLock()">Зафіксувати оператора</button>
+              <button type="button" class="btn-outline" onclick="calibrateDistance125()">Калібрувати 1.25 м</button>
+            </div>
+
+            <div class="auto-whitelist-bar">
+              <label class="checkbox-label">
+                <input type="checkbox" id="chk-whitelist-quick" onchange="toggleWhitelist(this.checked)">
+                <span id="lbl-whitelist-quick">Тільки скановані люди (0)</span>
+              </label>
+              <button type="button" class="btn-ghost-sm" onclick="switchTab('system')">База людей</button>
+            </div>
+          </div>
+
+          <!-- STOP PANEL -->
+          <div class="mode-panel" id="panel-stop">
+            <div class="stop-lock-center">
+              <div class="stop-icon-box">
+                <span class="stop-icon-sq"></span>
+              </div>
+              <div class="stop-lock-title">Двигуни заблоковані</div>
+              <div class="stop-lock-sub">Режим безпечної зупинки.</div>
+            </div>
+
+            <div class="action-pair">
+              <button type="button" class="btn-outline muted" id="btn-stop-lock" onclick="toggleTargetLock()">Зафіксувати оператора</button>
+              <button type="button" class="btn-outline muted" onclick="calibrateDistance125()">Калібрувати 1.25 м</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- TAB 2: ДАТЧИКИ (360° RADAR + TELEMETRY)                          -->
+    <!-- ================================================================ -->
+    <section class="tab-view" id="tab-sensors">
+      <div class="sensors-grid">
+        <!-- Left Card: 360° Obstacle Radar -->
+        <div class="card">
+          <div class="card-head">
+            <h2>Огляд перешкод</h2>
+            <span class="pill-badge ok" id="radar-esp-badge">ESP32: STOP</span>
+          </div>
+
+          <div class="radar-layout">
+            <div class="radar-box radar-front" id="rad-box-d1">
+              <div class="rad-label">Перед (D1 · US-025A)</div>
+              <div class="rad-value" id="rad-d1-val">-- см</div>
+              <div class="rad-bar"><div class="rad-fill" id="rad-d1-bar"></div></div>
+            </div>
+
+            <div class="radar-mid-row">
+              <div class="radar-box" id="rad-box-d3">
+                <div class="rad-label">Лівий (D3)</div>
+                <div class="rad-value" id="rad-d3-val">-- см</div>
+                <div class="rad-bar"><div class="rad-fill" id="rad-d3-bar"></div></div>
+              </div>
+
+              <div class="cart-silhouette" aria-hidden="true">
+                <svg viewBox="0 0 90 124" width="84" height="116">
+                  <rect x="6" y="14" width="9" height="24" rx="4" fill="#6b7280"/>
+                  <rect x="75" y="14" width="9" height="24" rx="4" fill="#6b7280"/>
+                  <rect x="6" y="84" width="9" height="24" rx="4" fill="#6b7280"/>
+                  <rect x="75" y="84" width="9" height="24" rx="4" fill="#6b7280"/>
+                  <rect x="18" y="8" width="54" height="108" rx="10" fill="#1e2430" stroke="#374151" stroke-width="2"/>
+                  <polyline points="40 65 45 59 50 65" fill="none" stroke="#cbd5e1" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </div>
+
+              <div class="radar-box" id="rad-box-d4">
+                <div class="rad-label">Правий (D4)</div>
+                <div class="rad-value" id="rad-d4-val">-- см</div>
+                <div class="rad-bar"><div class="rad-fill" id="rad-d4-bar"></div></div>
+              </div>
+            </div>
+
+            <div class="radar-box radar-rear" id="rad-box-d2">
+              <div class="rad-label">Зад (D2 · HC-SR04)</div>
+              <div class="rad-value" id="rad-d2-val">-- см</div>
+              <div class="rad-bar"><div class="rad-fill" id="rad-d2-bar"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Card: Drive & Tracking Telemetry -->
+        <div class="card">
+          <div class="card-head">
+            <h2>Привід і трекінг</h2>
+            <span class="pill-badge neutral" id="telem-track-badge">Пошук</span>
+          </div>
+
+          <div class="motor-bars-inline">
+            <div class="mbar-row">
+              <div class="mbar-head"><span>Лівий мотор</span><span class="mono-small" id="t-left-val">0 (0%)</span></div>
+              <div class="mbar-track"><div class="mbar-center"></div><div class="mbar-fill" id="t-left-bar"></div></div>
+            </div>
+            <div class="mbar-row">
+              <div class="mbar-head"><span>Правий мотор</span><span class="mono-small" id="t-right-val">0 (0%)</span></div>
+              <div class="mbar-track"><div class="mbar-center"></div><div class="mbar-fill" id="t-right-bar"></div></div>
+            </div>
+          </div>
+
+          <div class="telem-grid-2">
+            <div class="telem-box">
+              <div class="telem-lbl">Дистанція до цілі</div>
+              <div class="telem-val" id="t-dist">-- м</div>
+            </div>
+            <div class="telem-box">
+              <div class="telem-lbl">Висота рамки</div>
+              <div class="telem-val" id="t-bh">0 px</div>
+            </div>
+            <div class="telem-box">
+              <div class="telem-lbl">Камера / FPS</div>
+              <div class="telem-val" id="t-cam-fps">-- FPS</div>
+            </div>
+            <div class="telem-box">
+              <div class="telem-lbl">CPU / Живлення</div>
+              <div class="telem-val" id="t-cpu-pwr">--°C · 5V OK</div>
+            </div>
+            <div class="telem-box">
+              <div class="telem-lbl">UART пакет</div>
+              <div class="telem-val mono" id="t-uart-pkt">&lt;CMD,0,0&gt;</div>
+            </div>
+            <div class="telem-box">
+              <div class="telem-lbl">Обмін TX / RX</div>
+              <div class="telem-val mono" id="t-uart-cnt">0 / 0</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- TAB 3: СИСТЕМА (360° OPERATORS + 31 PARAMS + DIAGNOSTICS)        -->
+    <!-- ================================================================ -->
+    <section class="tab-view" id="tab-system">
+      <!-- 360° Operator Database Card -->
+      <div class="card operators-section">
+        <div class="card-head">
+          <h2>Скановані люди (360° база)</h2>
+          <label class="checkbox-label">
+            <input type="checkbox" id="chk-whitelist-sys" onchange="toggleWhitelist(this.checked)">
+            <span>Слідкувати лише за сканованими</span>
+          </label>
+        </div>
+
+        <div class="scan-form-row">
+          <input type="text" id="op-scan-name" class="text-input" placeholder="Ім'я людини (напр. Рома)" maxlength="40">
+          <label class="checkbox-label nowrap">
+            <input type="checkbox" id="op-scan-calib">
+            <span>Стою на 1.25 м</span>
+          </label>
+          <button type="button" class="btn-primary-white nowrap" id="btn-op-scan" onclick="startOperatorScan()">Сканувати (4.5 с)</button>
+        </div>
+
+        <div class="scan-progress-wrap hidden" id="scan-progress-wrap">
+          <div class="scan-progress-bar"><div class="scan-progress-fill" id="scan-progress-fill"></div></div>
+          <div class="scan-progress-text" id="scan-progress-text">Сканування...</div>
+        </div>
+
+        <p class="helper-text">Натисніть «Сканувати», станьте у кадр і повільно оберніться на 360° (спереду, збоку, зі спини).</p>
+
+        <div class="operators-list" id="operators-list">
+          <div class="empty-note">Поки немає сканованих людей — введіть ім'я та натисніть «Сканувати».</div>
+        </div>
+      </div>
+
+      <div class="system-grid">
+        <!-- Left Card: 31 System Settings -->
+        <div class="card">
+          <div class="card-head">
+            <h2>Налаштування системи</h2>
+          </div>
+
+          <div class="action-pair mb-12">
+            <button type="button" class="btn-outline" onclick="reconnectEsp32()">Перепідключити ESP32</button>
+            <button type="button" class="btn-outline" onclick="calibrateDistance125()">Калібрувати 1.25 м</button>
+          </div>
+
+          <!-- Bench Sensor Bypass Toggle -->
+          <div class="bypass-box" id="bypass-box">
+            <div>
+              <div class="bypass-title">Тестовий режим (без датчиків)</div>
+              <div class="bypass-sub">Лише RPi + ESP32 + драйвери та мотори (ультразвук ігнорується)</div>
+            </div>
+            <button type="button" class="btn-outline-sm" id="btn-sensor-bypass" onclick="toggleSensorBypass()">Увімкнути</button>
+          </div>
+
+          <!-- Accordion Group 1: AI & Ultrasonic Safety (5 params) -->
+          <details class="settings-group" open>
+            <summary>ШІ-розпізнавання та безпека (датчики)</summary>
+            <div class="fields-grid-3">
+              <label class="field">
+                <span>Поріг ШІ (YOLO)</span>
+                <input type="number" step="0.01" min="0.15" max="0.85" data-key="yolo_conf_threshold" value="0.42">
+              </label>
+              <label class="field">
+                <span>Збіг одягу (Re-ID)</span>
+                <input type="number" step="0.01" min="0.10" max="0.90" data-key="min_color_similarity" value="0.35">
+              </label>
+              <label class="field">
+                <span>Стоп перед/зад (см)</span>
+                <input type="number" step="1" min="15" max="80" data-key="obstacle_stop_cm" value="35">
+              </label>
+              <label class="field">
+                <span>Сповільнення (см)</span>
+                <input type="number" step="1" min="40" max="180" data-key="obstacle_slow_cm" value="75">
+              </label>
+              <label class="field">
+                <span>Відвід від стін (см)</span>
+                <input type="number" step="1" min="15" max="100" data-key="side_nudge_cm" value="40">
+              </label>
+            </div>
+          </details>
+
+          <!-- Accordion Group 2: Corner Pass & 180° Pivot (7 params) -->
+          <details class="settings-group" open>
+            <summary>Обхід кутів та авто-розворот 180°</summary>
+            <div class="group-body">
+              <label class="checkbox-label mb-10">
+                <input type="checkbox" data-key="corner_search_enabled" checked>
+                <span>Увімкнути обхід кутів і розворот 180° при втраті збоку</span>
+              </label>
+              <div class="fields-grid-3">
+                <label class="field">
+                  <span>Стіна в куті (см)</span>
+                  <input type="number" step="1" min="15" max="80" data-key="corner_wall_cm" value="32">
+                </label>
+                <label class="field">
+                  <span>Вихід з кута (см)</span>
+                  <input type="number" step="1" min="35" max="150" data-key="corner_clear_cm" value="65">
+                </label>
+                <label class="field">
+                  <span>Проїзд кута (с)</span>
+                  <input type="number" step="0.1" min="0.4" max="5.0" data-key="corner_pass_max_s" value="1.8">
+                </label>
+                <label class="field">
+                  <span>PWM кута</span>
+                  <input type="number" step="1" min="45" max="180" data-key="corner_pass_pwm" value="85">
+                </label>
+                <label class="field">
+                  <span>Пошук 180° (с)</span>
+                  <input type="number" step="0.1" min="1.0" max="8.0" data-key="search_pivot_max_s" value="3.8">
+                </label>
+                <label class="field">
+                  <span>PWM розвороту</span>
+                  <input type="number" step="1" min="45" max="180" data-key="search_pivot_pwm" value="95">
+                </label>
+              </div>
+            </div>
+          </details>
+
+          <!-- Accordion Group 3: Motors, Speed, Distance & Camera (13 params) -->
+          <details class="settings-group">
+            <summary>Мотори, швидкість, дистанція та камера</summary>
+            <div class="group-body">
+              <div class="fields-grid-3">
+                <label class="field">
+                  <span>Цільова висота (px)</span>
+                  <input type="number" step="1" min="120" max="440" data-key="target_box_height_px" value="280">
+                </label>
+                <label class="field">
+                  <span>Калібр. кост. K</span>
+                  <input type="number" step="1" min="100" max="1000" data-key="distance_calib_k" value="350">
+                </label>
+                <label class="field">
+                  <span>Зона утримання дальня (px)</span>
+                  <input type="number" step="1" min="5" max="100" data-key="hold_band_far_px" value="28">
+                </label>
+                <label class="field">
+                  <span>Зона утримання ближня (px)</span>
+                  <input type="number" step="1" min="10" max="140" data-key="hold_band_near_px" value="65">
+                </label>
+                <label class="field">
+                  <span>Мертва зона курсу (px)</span>
+                  <input type="number" step="1" min="4" max="60" data-key="steer_deadband_px" value="18">
+                </label>
+                <label class="field">
+                  <span>Макс. PWM повороту</span>
+                  <input type="number" step="1" min="50" max="255" data-key="steer_max_pwm" value="135">
+                </label>
+                <label class="field">
+                  <span>Макс. PWM вперед</span>
+                  <input type="number" step="1" min="60" max="255" data-key="speed_max_forward_pwm" value="185">
+                </label>
+                <label class="field">
+                  <span>Мін. PWM старту</span>
+                  <input type="number" step="1" min="15" max="90" data-key="min_effective_pwm" value="38">
+                </label>
+                <label class="field">
+                  <span>Баланс бортів (Trim)</span>
+                  <input type="number" step="0.01" min="-0.25" max="0.25" data-key="motor_trim" value="0">
+                </label>
+              </div>
+              <div class="checks-grid-2 mt-10">
+                <label class="checkbox-label"><input type="checkbox" data-key="invert_left_motor"><span>Інверсія лівого мотора</span></label>
+                <label class="checkbox-label"><input type="checkbox" data-key="invert_right_motor"><span>Інверсія правого мотора</span></label>
+                <label class="checkbox-label"><input type="checkbox" data-key="camera_hflip"><span>Дзеркало камери (H-Flip)</span></label>
+                <label class="checkbox-label"><input type="checkbox" data-key="camera_vflip"><span>Переворот камери (V-Flip)</span></label>
+              </div>
+            </div>
+          </details>
+
+          <!-- Accordion Group 4: Dual PID Gains (6 params) -->
+          <details class="settings-group">
+            <summary>Коефіцієнти ПІД (Steer / Speed)</summary>
+            <div class="fields-grid-3">
+              <label class="field">
+                <span>Steer Kp</span>
+                <input type="number" step="0.01" min="0" max="10" data-key="steer_kp" value="0.42">
+              </label>
+              <label class="field">
+                <span>Steer Ki</span>
+                <input type="number" step="0.005" min="0" max="10" data-key="steer_ki" value="0.015">
+              </label>
+              <label class="field">
+                <span>Steer Kd</span>
+                <input type="number" step="0.005" min="0" max="10" data-key="steer_kd" value="0.085">
+              </label>
+              <label class="field">
+                <span>Speed Kp</span>
+                <input type="number" step="0.01" min="0" max="10" data-key="speed_kp" value="0.90">
+              </label>
+              <label class="field">
+                <span>Speed Ki</span>
+                <input type="number" step="0.005" min="0" max="10" data-key="speed_ki" value="0.020">
+              </label>
+              <label class="field">
+                <span>Speed Kd</span>
+                <input type="number" step="0.005" min="0" max="10" data-key="speed_kd" value="0.140">
+              </label>
+            </div>
+          </details>
+
+          <div class="settings-footer">
+            <button type="button" class="btn-outline-sm" onclick="resetSettings()">Скинути стандартні</button>
+            <button type="button" class="btn-primary-white" onclick="saveSettings()">Зберегти налаштування</button>
+          </div>
+          <div class="toast-inline" id="settings-toast"></div>
+        </div>
+
+        <!-- Right Card: 5-Stage Diagnostics & RAM Event Console -->
+        <div class="card diag-card">
+          <div class="card-head">
+            <h2>Діагностика системи</h2>
+            <div class="diag-btn-row">
+              <button type="button" class="btn-ghost-sm" onclick="fetchDiagnostics()">Оновити</button>
+              <button type="button" class="btn-ghost-sm" onclick="copyDiagLog()">Копіювати</button>
+              <button type="button" class="btn-ghost-sm" onclick="clearDiagLog()">Очистити</button>
+            </div>
+          </div>
+
+          <div class="diag-stages" id="diag-stages"></div>
+          <pre class="diag-console" id="diag-console"></pre>
         </div>
       </div>
     </section>
   </main>
 
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="/static/app.js"></script>
 </body>
 </html>
-

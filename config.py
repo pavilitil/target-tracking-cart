@@ -1,14 +1,15 @@
 """
 Centralized configuration for the Target Tracking Assistant Cart (Master — Raspberry Pi 4).
 Hardware profile:
-  - Master: Raspberry Pi 4 (Debian Bookworm 64-bit)
+  - Master: Raspberry Pi 4 (Debian 64-bit, Python 3.13)
   - Camera: Waveshare OV5647 CSI (60.6° FOV, non-fisheye), 640x480 @ 30 FPS
   - Slave:  ESP32 DevKit V1 (30-pin) over USB UART (/dev/ttyUSB0 @ 115200 baud)
-  - Drive:  Differential drive, 2x JGY-370 12V 160 RPM worm gear motors + 2x BTS7960 43A
-  - Safety: 4x HC-SR04 ultrasonic sensors (2 front, 1 left, 1 right)
+  - Drive:  4WD Differential drive, 4x JGY-370 12V 160 RPM worm gear motors + 2x L298N (2 kHz PWM)
+  - Safety: 360° Ultrasonic array: D1 Front (US-025A), D2 Rear (HC-SR04), D3 Left, D4 Right
 
-Tunable PID gains / calibration are persisted to `settings.json` (see
-`CartConfig.load_from_json()` / `CartConfig.save_to_json()`) and auto-loaded at start-up.
+All 31 tunable settings are persisted to `settings.json` (see
+`CartConfig.load_from_json()` / `CartConfig.save_to_json()` / `CartConfig.reset_to_defaults()`)
+and auto-loaded at start-up.
 """
 
 import json
@@ -16,13 +17,14 @@ import logging
 import math
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, ClassVar, Dict, List, Mapping, Tuple
 
 logger = logging.getLogger("CartConfig")
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = "settings.json"
+OPERATORS_FILE = "operators.json"
 
 
 @dataclass
@@ -43,16 +45,16 @@ class CartConfig:
     yolo_ncnn_model_dir: str = "yolov8n_ncnn_model"
     yolo_conf_threshold: float = 0.42
     yolo_imgsz: int = 320  # Fast inference resolution on Raspberry Pi 4 CPU
-    torch_num_threads: int = 2  # Cap PyTorch CPU threads to prevent 4-core thermal runaway
-    min_color_similarity: float = 0.35  # Color Re-ID bystander rejection threshold
+    torch_num_threads: int = 2  # Cap PyTorch/OpenMP CPU threads to prevent thermal runaway
+    min_color_similarity: float = 0.35  # Dual-Zone HSV Re-ID match threshold
 
-    # --- Smart Thermal Guard & Eco Pacing (Raspberry Pi 4 without/with fan) ---
+    # --- Smart Thermal Guard & Eco Pacing (Raspberry Pi 4) ---
     thermal_warn_c: float = 70.0        # Enter THERMAL_ECO above 70°C
     thermal_protect_c: float = 78.0     # Enter THERMAL_PROTECT above 78°C
     ai_max_fps_normal: float = 12.0     # Max YOLO inference rate below 70°C (Alpha-Beta fills 30 FPS)
     ai_max_fps_eco: float = 6.0         # Max YOLO inference rate at 70..78°C
     ai_max_fps_protect: float = 3.5     # Max YOLO inference rate >= 78°C
-    ai_max_fps_idle: float = 2.0        # Eco AI rate when mode is STOP or MANUAL
+    ai_max_fps_idle: float = 0.8        # Eco AI rate when STOP (with viewer) or MANUAL
 
     # --- Target Alpha-Beta Filter & Occlusion Handling ---
     track_cx_alpha: float = 0.60        # Position gain for horizontal centre (cx)
@@ -91,19 +93,28 @@ class CartConfig:
     speed_ki: float = 0.020
     speed_kd: float = 0.140
     speed_max_forward_pwm: int = 185    # Safe cruising speed with 5-10 kg load
-    speed_max_reverse_pwm: int = 0      # Disable blind auto-reverse (no rear HC-SR04 sensor)
+    speed_max_reverse_pwm: int = 0      # Disable blind auto-reverse by default
 
     # Smooth acceleration / deceleration limits on RPi side (PWM units per control tick @ 30Hz)
     soft_ramp_accel_step: float = 20.0
     soft_ramp_decel_step: float = 28.0
     # Short occlusion window: keep the previous motion vector (decaying) while the person is
-    # hidden for less than this; afterwards ramp smoothly down to 0.
+    # hidden for less than this; afterwards trigger corner/search or ramp smoothly down to 0.
     target_lost_timeout_s: float = 0.40
+
+    # --- Corridor Navigation: PASS_CORNER & SEARCH_PIVOT 180° ---
+    corner_search_enabled: bool = True
+    corner_wall_cm: int = 32            # Side wall threshold indicating cart is beside a corner wall
+    corner_clear_cm: int = 65           # Side clearance threshold signaling open passage around corner
+    corner_pass_max_s: float = 1.8      # Max straight-ahead time to clear corner wall before pivoting
+    corner_pass_pwm: int = 85           # Gentle forward PWM while passing wall corner
+    search_pivot_max_s: float = 3.8     # Max 180° tank-turn search duration before safe stop
+    search_pivot_pwm: int = 95          # Tank-turn angular PWM during 180° search
 
     # --- Motor PWM & Calibration Limits ---
     max_pwm: int = 255
-    min_effective_pwm: int = 38         # Realistic JGY-370 worm-gear breakaway threshold
-    motor_trim: float = 0.0             # -0.25..+0.25 balance left vs right worm gearbox friction
+    min_effective_pwm: int = 38         # Realistic JGY-370 worm-gear breakaway threshold via L298N
+    motor_trim: float = 0.0             # -0.25..+0.25 balance left vs right gearbox friction
     invert_left_motor: bool = False
     invert_right_motor: bool = False
 
@@ -111,33 +122,55 @@ class CartConfig:
     serial_port: str = "/dev/ttyUSB0"
     serial_baudrate: int = 115200
     serial_timeout_s: float = 0.05
-    uart_tx_rate_hz: int = 25           # Send <CMD,L,R> every 40 ms (well inside 400ms watchdog)
+    uart_tx_rate_hz: int = 25           # Send <CMD,L,R[,1]> every 40 ms (well inside 400ms watchdog)
     uart_rx_timeout_s: float = 0.60     # RPi-side stale ESP32 telemetry timeout
 
-    # --- Ultrasonic Safety Thresholds (HC-SR04) ---
-    obstacle_stop_cm: int = 35          # Hard stop forward movement (< 35 cm)
-    obstacle_slow_cm: int = 75          # Proportional speed reduction (35..75 cm)
-    side_nudge_cm: int = 40             # Gentle steering assist away from side walls
+    # --- Ultrasonic 360° Safety Thresholds (D1 Front US-025A, D2 Rear, D3 Left, D4 Right) ---
+    obstacle_stop_cm: int = 35          # Hard stop forward (D1 < 35) & reverse (D2 < 35)
+    obstacle_slow_cm: int = 75          # Proportional forward speed reduction (35..75 cm)
+    side_nudge_cm: int = 40             # Gentle steering assist away from side walls (D3/D4)
 
     # --- Web UI Server ---
     flask_host: str = "0.0.0.0"
     flask_port: int = 5000
-    mjpeg_quality: int = 78
+    mjpeg_quality: int = 76
 
-    # --- Persisted tunables (settings.json): field name -> (min, max) ---
+    # --- 31 Persisted Tunables (settings.json): 26 numeric + 5 boolean ---
     PERSISTED_SETTINGS: ClassVar[Dict[str, Tuple[float, float]]] = {
+        # Group 1: AI & Ultrasonic Safety (5)
+        "yolo_conf_threshold": (0.15, 0.85),
+        "min_color_similarity": (0.10, 0.90),
+        "obstacle_stop_cm": (15, 80),
+        "obstacle_slow_cm": (40, 180),
+        "side_nudge_cm": (15, 100),
+        # Group 2: Corner Pass & 180° Pivot Search (6 numeric + 1 bool below)
+        "corner_wall_cm": (15, 80),
+        "corner_clear_cm": (35, 150),
+        "corner_pass_max_s": (0.4, 5.0),
+        "corner_pass_pwm": (45, 180),
+        "search_pivot_max_s": (1.0, 8.0),
+        "search_pivot_pwm": (45, 180),
+        # Group 3: Motors, Speed, Distance & Camera (9 numeric + 4 bool below)
+        "target_box_height_px": (120, 440),
+        "distance_calib_k": (100.0, 1000.0),
+        "hold_band_far_px": (5, 100),
+        "hold_band_near_px": (10, 140),
+        "steer_deadband_px": (4, 60),
+        "steer_max_pwm": (50, 255),
+        "speed_max_forward_pwm": (60, 255),
+        "min_effective_pwm": (15, 90),
+        "motor_trim": (-0.25, 0.25),
+        # Group 4: Dual PID Gains (6)
         "steer_kp": (0.0, 10.0),
         "steer_ki": (0.0, 10.0),
         "steer_kd": (0.0, 10.0),
         "speed_kp": (0.0, 10.0),
         "speed_ki": (0.0, 10.0),
         "speed_kd": (0.0, 10.0),
-        "target_box_height_px": (120, 440),
-        "distance_calib_k": (100.0, 1000.0),
-        "motor_trim": (-0.25, 0.25),
     }
 
     PERSISTED_BOOL_SETTINGS: ClassVar[Tuple[str, ...]] = (
+        "corner_search_enabled",
         "invert_left_motor",
         "invert_right_motor",
         "camera_hflip",
@@ -149,11 +182,27 @@ class CartConfig:
         """Relative paths are resolved next to config.py (independent of the working dir)."""
         return path if os.path.isabs(path) else os.path.join(_BASE_DIR, path)
 
+    @classmethod
+    def default_settings_dict(cls) -> Dict[str, Any]:
+        defaults = cls()
+        return defaults.settings_dict()
+
     def settings_dict(self) -> Dict[str, Any]:
-        res = {name: getattr(self, name) for name in self.PERSISTED_SETTINGS}
+        res: Dict[str, Any] = {name: getattr(self, name) for name in self.PERSISTED_SETTINGS}
         for name in self.PERSISTED_BOOL_SETTINGS:
             res[name] = bool(getattr(self, name))
         return res
+
+    def reset_to_defaults(self, path: str = SETTINGS_FILE, save: bool = True) -> bool:
+        """Restores all 31 persisted tunables to factory defaults."""
+        defaults = type(self)()
+        for name in self.PERSISTED_SETTINGS:
+            setattr(self, name, getattr(defaults, name))
+        for name in self.PERSISTED_BOOL_SETTINGS:
+            setattr(self, name, bool(getattr(defaults, name)))
+        if save:
+            return self.save_to_json(path)
+        return True
 
     @classmethod
     def validate_settings(cls, data: Mapping[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
@@ -167,6 +216,8 @@ class CartConfig:
         if "target_box_height_px" not in normalized and "target_box_height" in normalized:
             normalized["target_box_height_px"] = normalized["target_box_height"]
 
+        field_types = {f.name: f.type for f in fields(cls)}
+
         for name, (lo, hi) in cls.PERSISTED_SETTINGS.items():
             raw = normalized.get(name)
             if raw is None:
@@ -174,6 +225,8 @@ class CartConfig:
             try:
                 if isinstance(raw, bool):
                     raise ValueError("bool")
+                if isinstance(raw, str):
+                    raw = raw.strip().replace(",", ".")
                 value = float(raw)
             except (TypeError, ValueError):
                 errors.append(f"{name}: {raw!r} is not a number")
@@ -181,8 +234,8 @@ class CartConfig:
             if not math.isfinite(value) or not (lo <= value <= hi):
                 errors.append(f"{name}: {raw!r} is outside {lo:g}..{hi:g}")
                 continue
-            is_int_field = type(getattr(cls, name)) is int
-            clean[name] = int(round(value)) if is_int_field else value
+            is_int_field = (type(getattr(cls, name)) is int) or (field_types.get(name) is int)
+            clean[name] = int(round(value)) if is_int_field else round(value, 4)
 
         for name in cls.PERSISTED_BOOL_SETTINGS:
             raw = normalized.get(name)

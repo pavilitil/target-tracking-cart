@@ -1,11 +1,14 @@
 """
-Dual PID Controller (Angular Steering + Linear Distance/Speed) and Differential Drive Mixer
-for the Target Tracking Assistant Cart.
+Dual PID Controller (Angular Steering + Linear Distance/Speed),
+Sensor Fusion (Camera + Front US-025A -> FUSED_US),
+Corridor Navigation (PASS_CORNER + SEARCH_PIVOT 180°),
+360° Ultrasonic Safety Layer (D1 Front, D2 Rear, D3 Left, D4 Right),
+and Differential Drive Mixer for the Target Tracking Assistant Cart.
 """
 
 import math
 import time
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from config import CartConfig, CONFIG
 
 
@@ -60,11 +63,6 @@ class PIDController:
         now: Optional[float] = None,
         error_rate: Optional[float] = None,
     ) -> float:
-        """
-        error_rate (units/s): externally estimated d(error)/dt, e.g. the velocity from the
-        vision Alpha-Beta filter. When given it replaces the finite difference of the error,
-        so measurement steps / re-acquisition jumps do not spike the D term.
-        """
         if now is None:
             now = time.monotonic()
 
@@ -74,7 +72,6 @@ class PIDController:
             dt = max(0.005, min(0.25, now - self._last_time))
         self._last_time = now
 
-        # Apply deadband around zero error to prevent motor hunting
         if abs(error) <= self.deadband:
             self._integral *= 0.80
             self._prev_error = 0.0
@@ -85,26 +82,21 @@ class PIDController:
             self.last_output = 0.0
             return 0.0
 
-        # Subtract deadband for continuous transition without step jump
         effective_error = (
             error - self.deadband if error > 0 else error + self.deadband
         )
 
-        # Reset integral on zero-crossing to prevent overshoot
         if self._prev_error is not None and (effective_error * self._prev_error < 0):
             self._integral = 0.0
 
-        # Proportional term
         self.last_p = self.kp * effective_error
 
-        # Integral term with anti-windup clamp
         self._integral += effective_error * dt
         self._integral = max(
             -self.integral_limit, min(self.integral_limit, self._integral)
         )
         self.last_i = self.ki * self._integral
 
-        # Derivative term with exponential moving average filter
         if error_rate is not None:
             raw_d = float(error_rate)
         elif self._prev_error is None:
@@ -127,17 +119,15 @@ class DualPIDCartController:
     """
     Combines:
       1. Angular PID (Steering by horizontal target offset cx - frame_center_x)
-      2. Linear PID  (Speed by bounding box height for 1.0m - 1.5m target distance)
-      3. Smooth Slew-Rate Ramp (soft stop when target reached or person lost)
-      4. Ultrasonic Safety Layer (4x HC-SR04 obstacle avoidance)
-      5. Occlusion hold: target hidden < target_lost_timeout_s -> keep the previous motion
-         vector with exponential decay; afterwards ramp smoothly down to 0.
+      2. Linear PID  (Speed by fused distance / box_height for 1.0m - 1.5m target distance)
+      3. Sensor Fusion (Camera + Front US-025A D1 -> FUSED_US)
+      4. Corridor Navigation: PASS_CORNER (clear side wall >= 65cm) & SEARCH_PIVOT 180°
+      5. Smooth Slew-Rate Ramp + 360° Ultrasonic Safety (D1 Front, D2 Rear, D3 Left, D4 Right)
     """
 
     def __init__(self, config: CartConfig = CONFIG) -> None:
         self.cfg = config
 
-        # 1. Angular PID (Steering)
         self.steering_pid = PIDController(
             kp=self.cfg.steer_kp,
             ki=self.cfg.steer_ki,
@@ -148,7 +138,6 @@ class DualPIDCartController:
             integral_limit=120.0,
         )
 
-        # 2. Linear PID (Distance / Speed) - deadband=0.0 because hold_band handles the zone
         self.speed_pid = PIDController(
             kp=self.cfg.speed_kp,
             ki=self.cfg.speed_ki,
@@ -168,6 +157,11 @@ class DualPIDCartController:
         self._in_hold_band: bool = False
         self.status_reason: str = "IDLE"
 
+        # Corridor navigation state (PASS_CORNER -> SEARCH_PIVOT 180°)
+        self._last_exit_dir: int = 0          # -1 (left), +1 (right), 0 (none)
+        self._nav_state: str = "NONE"         # "NONE" | "PASS_CORNER" | "SEARCH_PIVOT" | "DONE"
+        self._nav_phase_start: float = 0.0
+
     def reset(self) -> None:
         self.steering_pid.reset()
         self.speed_pid.reset()
@@ -178,56 +172,40 @@ class DualPIDCartController:
         self._hold_linear = 0.0
         self._hold_angular = 0.0
         self._in_hold_band = False
+        self._last_exit_dir = 0
+        self._nav_state = "NONE"
+        self._nav_phase_start = 0.0
         self.status_reason = "STOPPED"
 
-    def update_gains(
-        self,
-        steer_kp: Optional[float] = None,
-        steer_ki: Optional[float] = None,
-        steer_kd: Optional[float] = None,
-        speed_kp: Optional[float] = None,
-        speed_ki: Optional[float] = None,
-        speed_kd: Optional[float] = None,
-        target_box_height: Optional[int] = None,
-        distance_calib_k: Optional[float] = None,
-        motor_trim: Optional[float] = None,
-        invert_left_motor: Optional[bool] = None,
-        invert_right_motor: Optional[bool] = None,
-        camera_hflip: Optional[bool] = None,
-        camera_vflip: Optional[bool] = None,
-    ) -> None:
-        # Gains are mirrored into the config so CartConfig.save_to_json() persists them
-        if steer_kp is not None:
-            self.steering_pid.kp = self.cfg.steer_kp = float(steer_kp)
-        if steer_ki is not None:
-            self.steering_pid.ki = self.cfg.steer_ki = float(steer_ki)
-        if steer_kd is not None:
-            self.steering_pid.kd = self.cfg.steer_kd = float(steer_kd)
-        if speed_kp is not None:
-            self.speed_pid.kp = self.cfg.speed_kp = float(speed_kp)
-        if speed_ki is not None:
-            self.speed_pid.ki = self.cfg.speed_ki = float(speed_ki)
-        if speed_kd is not None:
-            self.speed_pid.kd = self.cfg.speed_kd = float(speed_kd)
-        if target_box_height is not None:
-            self.cfg.target_box_height_px = int(target_box_height)
-        if distance_calib_k is not None:
-            self.cfg.distance_calib_k = float(distance_calib_k)
-        if motor_trim is not None:
-            self.cfg.motor_trim = max(-0.25, min(0.25, float(motor_trim)))
-        if invert_left_motor is not None:
-            self.cfg.invert_left_motor = bool(invert_left_motor)
-        if invert_right_motor is not None:
-            self.cfg.invert_right_motor = bool(invert_right_motor)
-        if camera_hflip is not None:
-            self.cfg.camera_hflip = bool(camera_hflip)
-        if camera_vflip is not None:
-            self.cfg.camera_vflip = bool(camera_vflip)
+    def sync_from_config(self) -> None:
+        """Synchronizes internal PID limits/gains from self.cfg (after reset or bulk settings update)."""
+        self.steering_pid.kp = float(self.cfg.steer_kp)
+        self.steering_pid.ki = float(self.cfg.steer_ki)
+        self.steering_pid.kd = float(self.cfg.steer_kd)
+        self.steering_pid.deadband = float(self.cfg.steer_deadband_px)
+        self.steering_pid.min_out = -float(self.cfg.steer_max_pwm)
+        self.steering_pid.max_out = float(self.cfg.steer_max_pwm)
+
+        self.speed_pid.kp = float(self.cfg.speed_kp)
+        self.speed_pid.ki = float(self.cfg.speed_ki)
+        self.speed_pid.kd = float(self.cfg.speed_kd)
+        self.speed_pid.min_out = -float(self.cfg.speed_max_reverse_pwm)
+        self.speed_pid.max_out = float(self.cfg.speed_max_forward_pwm)
+
+    def update_gains(self, **kwargs: Any) -> None:
+        """Applies any subset of the 31 CartConfig settings and syncs PID internals."""
+        if "target_box_height" in kwargs and "target_box_height_px" not in kwargs:
+            kwargs["target_box_height_px"] = kwargs.pop("target_box_height")
+        for key, val in kwargs.items():
+            if val is None:
+                continue
+            if hasattr(self.cfg, key):
+                setattr(self.cfg, key, val)
+        self.sync_from_config()
 
     @staticmethod
     def _slew_limit(current: float, target: float, accel_step: float, decel_step: float) -> float:
         diff = target - current
-        # Use decel_step when slowing down toward 0 or reversing sign
         step = decel_step if (abs(target) < abs(current) or target * current < 0) else accel_step
         if abs(diff) <= step:
             return target
@@ -244,60 +222,88 @@ class DualPIDCartController:
         v_box_height: Optional[float] = None,
         now: Optional[float] = None,
         posture_state: str = "STANDING",
-    ) -> Tuple[int, int, Dict[str, float]]:
+        sensor_bypass: bool = False,
+    ) -> Tuple[int, int, Dict[str, Any]]:
         """
         Calculates (left_pwm, right_pwm, debug_metrics) in AUTO AI mode.
-        sensors_cm = (D1_front_left, D2_front_right, D3_left, D4_right)
-        vx, v_box_height = velocities (px/s) estimated by the 1D Alpha-Beta filter.
+        sensors_cm = (D1_front, D2_rear, D3_left, D4_right) in centimeters.
         """
         if now is None:
             now = time.monotonic()
-        d1_fl, d2_fr, d3_l, d4_r = sensors_cm
-        min_front_cm = min(d1_fl, d2_fr)
+        d1_front, d2_rear, d3_left, d4_right = sensors_cm
 
         frame_center_x = self.cfg.frame_width // 2
         error_x = 0.0
         error_h = 0.0
+        distance_source = "CAMERA"
+        fused_dist_m = round(self.cfg.distance_calib_k / max(30.0, float(box_height)), 2) if box_height > 20 else 0.0
 
         if detected and box_height > 20:
             self._last_seen_time = now
             self._occlusion_active = False
+            self._nav_state = "NONE"
 
-            # 1. Angular Error: positive when person is to the right of center
-            # d(cx - center_x)/dt = vx from Alpha-Beta filter (avoids finite-difference D spikes)
-            error_x = float(cx - frame_center_x)
+            # Record exit-side hint for corridor corner pass / 180° pivot if target disappears off-edge
+            offset_x = cx - frame_center_x
+            vx_val = float(vx) if vx is not None else 0.0
+            if cx <= 190 or vx_val <= -70.0:
+                self._last_exit_dir = -1
+            elif cx >= (self.cfg.frame_width - 190) or vx_val >= 70.0:
+                self._last_exit_dir = 1
+            elif box_height >= int(self.cfg.target_box_height_px * 0.85) and abs(offset_x) >= 30:
+                # Close operator walking past the cart -> remember which side they passed on
+                self._last_exit_dir = -1 if offset_x < 0 else 1
+
+            # 1. Angular Error (Steering)
+            error_x = float(offset_x)
             error_x_rate = float(vx) if vx is not None else None
             raw_angular = self.steering_pid.update(error_x, now, error_rate=error_x_rate)
 
-            # 2. Linear Error: boundary-relative so leaving hold_band starts smoothly at 0.0
-            # d(boundary - box_height)/dt = -v_box_height from Alpha-Beta filter
-            error_h_rate = -float(v_box_height) if v_box_height is not None else None
+            # 2. Sensor Fusion (Camera + Front US-025A D1 -> FUSED_US)
+            eff_box_height = float(box_height)
+            cam_dist_m = self.cfg.distance_calib_k / max(30.0, eff_box_height)
+            if (
+                not sensor_bypass
+                and abs(offset_x) <= 135
+                and self.cfg.obstacle_stop_cm <= d1_front <= 240
+            ):
+                us_dist_m = d1_front / 100.0
+                if abs(us_dist_m - cam_dist_m) <= 0.90 or us_dist_m <= 1.80:
+                    fused_dist_m = round(0.40 * cam_dist_m + 0.60 * us_dist_m, 2)
+                    eff_box_height = self.cfg.distance_calib_k / max(0.35, fused_dist_m)
+                    distance_source = "FUSED_US"
+            else:
+                fused_dist_m = round(cam_dist_m, 2)
 
-            # Hysteresis on 1.0-1.5m Hold Band to prevent boundary chatter
+            # 3. Linear Error (Hold Band with Hysteresis + Posture Guard + TTC Brake)
+            error_h_rate = -float(v_box_height) if v_box_height is not None else None
             low_bh = self.cfg.target_box_height_px - self.cfg.hold_band_far_px
             high_bh = self.cfg.target_box_height_px + self.cfg.hold_band_near_px
             hyst = 8 if self._in_hold_band else 0
+
             if posture_state != "STANDING":
                 self._in_hold_band = False
                 self.speed_pid.reset()
                 error_h = 0.0
                 raw_linear = 0.0
                 self.status_reason = f"POSTURE_HOLD ({posture_state})"
-            elif (low_bh - hyst) <= box_height <= (high_bh + hyst):
+            elif (low_bh - hyst) <= eff_box_height <= (high_bh + hyst):
                 self._in_hold_band = True
                 self.speed_pid.reset()
                 error_h = 0.0
                 raw_linear = 0.0
-                self.status_reason = "TARGET_DIST_OK (1.0-1.5m)"
+                self.status_reason = (
+                    "TARGET_DIST_OK (FUSED_US)" if distance_source == "FUSED_US" else "TARGET_DIST_OK (1.0-1.5m)"
+                )
             else:
                 self._in_hold_band = False
-                if box_height < low_bh:
-                    error_h = float(low_bh - box_height)
+                if eff_box_height < low_bh:
+                    error_h = float(low_bh - eff_box_height)
                 else:
-                    error_h = float(high_bh - box_height)
+                    error_h = float(high_bh - eff_box_height)
                 raw_linear = self.speed_pid.update(error_h, now, error_rate=error_h_rate)
 
-                # Visual Time-To-Contact (TTC) Looming Brake: if approaching rapidly (1/TTC > 0.55 s^-1)
+                # Visual Time-To-Contact (TTC) Looming Brake
                 if (
                     v_box_height is not None
                     and raw_linear > 0
@@ -306,10 +312,11 @@ class DualPIDCartController:
                     raw_linear = 0.0
                     self.status_reason = "TTC_LOOMING_BRAKE"
                 elif raw_linear > 0:
-                    # Heading-Alignment Cosine Gate for 60.6° FOV: pivot first before full forward speed
                     align_scale = max(0.30, 1.0 - (abs(error_x) / 220.0) ** 2)
                     raw_linear *= align_scale
-                    self.status_reason = "FOLLOWING_FORWARD"
+                    self.status_reason = (
+                        "FOLLOWING_FUSED_US" if distance_source == "FUSED_US" else "FOLLOWING_FORWARD"
+                    )
                 elif raw_linear < 0:
                     self.status_reason = "TOO_CLOSE_BACKING_OFF"
                 else:
@@ -318,8 +325,6 @@ class DualPIDCartController:
             self._hold_linear = raw_linear
             self._hold_angular = raw_angular
         else:
-            # Short occlusion (< 0.4s): keep previous vector with velocity decay;
-            # after 0.4s: smoothly brake to 0.
             lost_elapsed = (
                 (now - self._last_seen_time)
                 if self._last_seen_time is not None
@@ -332,6 +337,56 @@ class DualPIDCartController:
                 raw_linear = self._hold_linear * decay
                 raw_angular = self._hold_angular * decay
                 self.status_reason = f"OCCLUSION_HOLD ({lost_elapsed:.2f}s)"
+            elif self.cfg.corner_search_enabled and self._last_exit_dir != 0 and self._nav_state != "DONE":
+                # Corridor Navigation: PASS_CORNER (clear side wall) -> SEARCH_PIVOT 180°
+                self._occlusion_active = False
+                self.steering_pid.reset()
+                self.speed_pid.reset()
+                turn_dir = self._last_exit_dir  # -1 = left, +1 = right
+                side_cm = d3_left if turn_dir < 0 else d4_right
+                dir_label = "LEFT" if turn_dir < 0 else "RIGHT"
+
+                if self._nav_state == "NONE":
+                    if (not sensor_bypass) and (side_cm <= self.cfg.corner_wall_cm) and (d1_front >= self.cfg.obstacle_stop_cm + 8):
+                        self._nav_state = "PASS_CORNER"
+                        self._nav_phase_start = now
+                    else:
+                        self._nav_state = "SEARCH_PIVOT"
+                        self._nav_phase_start = now
+
+                if self._nav_state == "PASS_CORNER":
+                    pass_elapsed = now - self._nav_phase_start
+                    front_blocked = (not sensor_bypass) and (d1_front < self.cfg.obstacle_stop_cm + 6)
+                    if (
+                        sensor_bypass
+                        or side_cm >= self.cfg.corner_clear_cm
+                        or pass_elapsed >= self.cfg.corner_pass_max_s
+                        or front_blocked
+                    ):
+                        self._nav_state = "SEARCH_PIVOT"
+                        self._nav_phase_start = now
+                    else:
+                        raw_linear = float(self.cfg.corner_pass_pwm)
+                        # Keep gently clear of the corner wall while passing straight
+                        raw_angular = (-turn_dir * 16.0) if side_cm < self.cfg.corner_wall_cm else 0.0
+                        self.status_reason = f"PASS_CORNER_{dir_label} ({side_cm}cm)"
+
+                if self._nav_state == "SEARCH_PIVOT":
+                    pivot_elapsed = now - self._nav_phase_start
+                    if pivot_elapsed >= self.cfg.search_pivot_max_s:
+                        self._nav_state = "DONE"
+                        self._last_exit_dir = 0
+                        raw_linear = 0.0
+                        raw_angular = 0.0
+                        self.status_reason = "TARGET_LOST_SOFT_STOP"
+                    else:
+                        raw_linear = 0.0
+                        raw_angular = float(turn_dir * self.cfg.search_pivot_pwm)
+                        self.status_reason = f"SEARCH_PIVOT_{dir_label} ({pivot_elapsed:.1f}s)"
+                elif self._nav_state == "DONE":
+                    raw_linear = 0.0
+                    raw_angular = 0.0
+                    self.status_reason = "TARGET_LOST_SOFT_STOP"
             else:
                 self._occlusion_active = False
                 self._hold_linear = 0.0
@@ -342,32 +397,37 @@ class DualPIDCartController:
                 self.speed_pid.reset()
                 self.status_reason = "TARGET_LOST_SOFT_STOP"
 
-        # 3. Ultrasonic Safety & Obstacle Avoidance Layer
-        if min_front_cm < self.cfg.obstacle_stop_cm:
-            # Hard safety interlock: block any forward velocity immediately
-            if raw_linear > 0:
-                raw_linear = 0.0
-            if self._smooth_linear > 0:
-                self._smooth_linear = 0.0
-            self.status_reason = f"OBSTACLE_STOP ({min_front_cm}cm < {self.cfg.obstacle_stop_cm}cm)"
-        elif min_front_cm < self.cfg.obstacle_slow_cm and raw_linear > 0:
-            # Proportional slowdown between 75 cm and 35 cm
-            scale = (min_front_cm - self.cfg.obstacle_stop_cm) / float(
-                self.cfg.obstacle_slow_cm - self.cfg.obstacle_stop_cm
-            )
-            raw_linear *= max(0.0, min(1.0, scale))
-            self.status_reason = f"OBSTACLE_SLOWDOWN ({min_front_cm}cm)"
+        # 4. 360° Ultrasonic Safety & Obstacle Avoidance Layer (unless bench sensor_bypass is active)
+        if not sensor_bypass:
+            if d1_front < self.cfg.obstacle_stop_cm:
+                if raw_linear > 0:
+                    raw_linear = 0.0
+                if self._smooth_linear > 0:
+                    self._smooth_linear = 0.0
+                self.status_reason = f"OBSTACLE_FRONT_STOP ({d1_front}cm < {self.cfg.obstacle_stop_cm}cm)"
+            elif d1_front < self.cfg.obstacle_slow_cm and raw_linear > 0 and self._nav_state != "PASS_CORNER":
+                scale = (d1_front - self.cfg.obstacle_stop_cm) / float(
+                    max(1, self.cfg.obstacle_slow_cm - self.cfg.obstacle_stop_cm)
+                )
+                raw_linear *= max(0.0, min(1.0, scale))
+                self.status_reason = f"OBSTACLE_SLOWDOWN ({d1_front}cm)"
 
-        # Gentle side obstacle avoidance nudge when moving forward
-        if raw_linear > 15.0:
-            if d3_l < self.cfg.side_nudge_cm and d3_l < d4_r:
-                # Obstacle on left -> nudge right
-                raw_angular += 28.0 * (1.0 - d3_l / float(self.cfg.side_nudge_cm))
-            elif d4_r < self.cfg.side_nudge_cm and d4_r < d3_l:
-                # Obstacle on right -> nudge left
-                raw_angular -= 28.0 * (1.0 - d4_r / float(self.cfg.side_nudge_cm))
+            if d2_rear < self.cfg.obstacle_stop_cm:
+                if raw_linear < 0:
+                    raw_linear = 0.0
+                if self._smooth_linear < 0:
+                    self._smooth_linear = 0.0
+                if "OBSTACLE_FRONT" not in self.status_reason:
+                    self.status_reason = f"OBSTACLE_REAR_STOP ({d2_rear}cm < {self.cfg.obstacle_stop_cm}cm)"
 
-        # 4. Smooth Slew-Rate Limiting (protects worm gears & 5-10 kg cargo)
+            # Gentle side obstacle avoidance nudge when moving forward
+            if raw_linear > 15.0 and self._nav_state == "NONE":
+                if d3_left < self.cfg.side_nudge_cm and d3_left < d4_right:
+                    raw_angular += 28.0 * (1.0 - d3_left / float(max(1, self.cfg.side_nudge_cm)))
+                elif d4_right < self.cfg.side_nudge_cm and d4_right < d3_left:
+                    raw_angular -= 28.0 * (1.0 - d4_right / float(max(1, self.cfg.side_nudge_cm)))
+
+        # 5. Smooth Slew-Rate Limiting
         self._smooth_linear = self._slew_limit(
             self._smooth_linear,
             raw_linear,
@@ -381,12 +441,10 @@ class DualPIDCartController:
             self.cfg.soft_ramp_decel_step * 1.5,
         )
 
-        # 5. Differential Drive Mixing
-        # Left wheel = Linear + Angular, Right wheel = Linear - Angular
+        # 6. Differential Drive Mixing
         left_f = self._smooth_linear + self._smooth_angular
         right_f = self._smooth_linear - self._smooth_angular
 
-        # Normalize if either wheel exceeds max_pwm to preserve steering curvature
         peak = max(abs(left_f), abs(right_f))
         if peak > self.cfg.max_pwm:
             scale = self.cfg.max_pwm / peak
@@ -396,20 +454,25 @@ class DualPIDCartController:
         left_pwm = int(round(left_f))
         right_pwm = int(round(right_f))
 
-        # Apply minimum effective PWM deadzone cleanup
         if abs(left_pwm) < self.cfg.min_effective_pwm:
             left_pwm = 0
         if abs(right_pwm) < self.cfg.min_effective_pwm:
             right_pwm = 0
 
-        # Final safety guarantee: never send positive PWM when front obstacle < 35 cm
-        if min_front_cm < self.cfg.obstacle_stop_cm:
-            if left_pwm > 0:
-                left_pwm = 0
-            if right_pwm > 0:
-                right_pwm = 0
+        # Final 360° safety guarantee on wheel outputs
+        if not sensor_bypass:
+            if d1_front < self.cfg.obstacle_stop_cm:
+                if left_pwm > 0:
+                    left_pwm = 0
+                if right_pwm > 0:
+                    right_pwm = 0
+            if d2_rear < self.cfg.obstacle_stop_cm:
+                if left_pwm < 0:
+                    left_pwm = 0
+                if right_pwm < 0:
+                    right_pwm = 0
 
-        metrics = {
+        metrics: Dict[str, Any] = {
             "error_x": round(error_x, 1),
             "error_h": round(error_h, 1),
             "linear_pwm": round(self._smooth_linear, 1),
@@ -420,6 +483,8 @@ class DualPIDCartController:
             "speed_p": round(self.speed_pid.last_p, 1),
             "speed_i": round(self.speed_pid.last_i, 1),
             "speed_d": round(self.speed_pid.last_d, 1),
+            "distance_source": distance_source,
+            "fused_distance_m": fused_dist_m,
+            "nav_state": self._nav_state,
         }
         return left_pwm, right_pwm, metrics
-
