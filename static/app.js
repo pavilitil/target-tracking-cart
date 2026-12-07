@@ -791,8 +791,8 @@ async function pollTelemetry() {
       settingsHydrated = true;
     }
 
-    // Audio alert on critical state transitions
-    const criticalKey = (t.undervoltage ? "UV" : "") + (String(m.status_reason).includes("OBSTACLE") ? "OBS" : "");
+    // Audio alert on obstacle stop transitions
+    const criticalKey = String(m.status_reason).includes("OBSTACLE") ? "OBS" : "";
     if (criticalKey && criticalKey !== lastAlertState) {
       playBeep(440, 0.18);
     }

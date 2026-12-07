@@ -580,10 +580,6 @@ class RobotCartSupervisor:
                 self.pid.status_reason = "EMERGENCY_OR_USER_STOP"
                 metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
 
-            if self.tracker.undervoltage_now and (l_pwm != 0 or r_pwm != 0):
-                l_pwm = int(round(l_pwm * 0.65))
-                r_pwm = int(round(r_pwm * 0.65))
-
             with self._frame_cond:
                 if self.mode == "STOP":
                     l_pwm = 0
@@ -617,7 +613,7 @@ class RobotCartSupervisor:
             uv_now = self.tracker.undervoltage_now
             if uv_now != self._last_logged_uv:
                 if uv_now:
-                    logger.error("RPi4 UNDERVOLTAGE (<4.63V) detected! Motor PWM throttled to 65%%.")
+                    logger.warning("RPi4 5V low voltage (<4.63V) reported (PWM throttling disabled).")
                 else:
                     logger.info("RPi4 5V power recovered (undervoltage cleared).")
                 self._last_logged_uv = uv_now
