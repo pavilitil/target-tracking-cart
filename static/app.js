@@ -605,7 +605,7 @@ function updateRadarCell(valId, barId, boxId, cm, stopCm) {
   const boxEl = document.getElementById(boxId);
   if (valEl) valEl.textContent = `${cm} см`;
   const pct = Math.max(4, Math.min(100, Math.round((cm / 400) * 100)));
-  const danger = cm < stopCm;
+  const danger = cm <= stopCm;
   const warn = !danger && cm < stopCm * 2;
   if (barEl) {
     barEl.style.width = `${pct}%`;
@@ -624,6 +624,8 @@ function formatHeaderSubtitle(data) {
   if (mode === "MANUAL") {
     if (reason.includes("BLOCKED_FRONT")) return "Ручний — стоп перешкода спереду";
     if (reason.includes("BLOCKED_REAR")) return "Ручний — стоп перешкода ззаду";
+    if (reason.includes("SLOW_FRONT")) return "Ручний — сповільнення (перешкода спереду)";
+    if (reason.includes("SLOW_REAR")) return "Ручний — сповільнення (перешкода ззаду)";
     return reason === "MANUAL_DRIVING" || reason === "MANUAL_BYPASS_DRIVING"
       ? "Ручний режим — рух"
       : "Ручний режим — очікування";
@@ -716,8 +718,8 @@ async function pollTelemetry() {
       const cell = document.getElementById(cellId);
       if (el) el.textContent = cm;
       if (cell) {
-        cell.classList.toggle("danger", !sensorBypass && cm < stopCm);
-        cell.classList.toggle("warn", !sensorBypass && cm >= stopCm && cm < stopCm * 2);
+        cell.classList.toggle("danger", !sensorBypass && cm <= stopCm);
+        cell.classList.toggle("warn", !sensorBypass && cm > stopCm && cm < stopCm * 2);
       }
     });
 

@@ -88,11 +88,16 @@ class RobotCartSupervisor:
         self.tracker.set_operating_mode("STOP")
         self.tracker.set_stream_active(False)
 
-        # Manual control state
+        # Manual control state & anti-bounce obstacle hysteresis latches
         self._manual_left_pwm: int = 0
         self._manual_right_pwm: int = 0
         self._manual_last_cmd_time: float = 0.0
         self._manual_max_pwm: int = 190
+        self._manual_front_blocked: bool = False
+        self._manual_front_block_until: float = 0.0
+        self._manual_rear_blocked: bool = False
+        self._manual_rear_block_until: float = 0.0
+        self._prev_manual_blocked: bool = False
 
         # Latest telemetry & lazy on-demand JPEG encoding state for MJPEG streaming
         self._latest_det = DetectionResult()
@@ -155,6 +160,11 @@ class RobotCartSupervisor:
             self.mode = normalized
             self._manual_left_pwm = 0
             self._manual_right_pwm = 0
+            self._manual_front_blocked = False
+            self._manual_front_block_until = 0.0
+            self._manual_rear_blocked = False
+            self._manual_rear_block_until = 0.0
+            self._prev_manual_blocked = False
             self.pid.reset()
             if normalized == "STOP":
                 self._left_pwm = 0
@@ -166,7 +176,15 @@ class RobotCartSupervisor:
         return normalized
 
     def set_sensor_bypass(self, enabled: bool) -> bool:
-        return self.uart.set_sensor_bypass(enabled)
+        active = self.uart.set_sensor_bypass(enabled)
+        if active:
+            with self._lock:
+                self._manual_front_blocked = False
+                self._manual_front_block_until = 0.0
+                self._manual_rear_blocked = False
+                self._manual_rear_block_until = 0.0
+                self._prev_manual_blocked = False
+        return active
 
     def set_manual_vector(
         self, joy_x: float, joy_y: float, max_pwm: Optional[int] = None
@@ -432,6 +450,7 @@ class RobotCartSupervisor:
             with self._lock:
                 current_mode = self.mode
 
+            urgent_stop_now = False
             if current_mode == "AUTO":
                 if not self.uart._simulation_mode and self.camera.source_type == "DEMO_SIMULATOR":
                     l_pwm = 0
@@ -466,26 +485,96 @@ class RobotCartSupervisor:
                     l_pwm = self._manual_left_pwm
                     r_pwm = self._manual_right_pwm
 
-                # 360° Front (D1) & Rear (D2) protection in MANUAL mode unless bench sensor_bypass is ON
+                # 360° Front (D1) & Rear (D2) protection in MANUAL mode:
+                #   - Hard stop <= obstacle_stop_cm with 8 cm release hysteresis + 0.35 s anti-bounce latch
+                #     (prevents pulsing into soft-clothed legs when ultrasound jitters 32 <-> 38 cm)
+                #   - Proportional slowdown between obstacle_stop_cm and obstacle_slow_cm (35..75 cm)
+                #     so the cart never slams into an obstacle from 100% speed
                 blocked_reason = ""
+                slow_reason = ""
                 if not bypass:
-                    if d1_front < self.cfg.obstacle_stop_cm and (l_pwm > 0 or r_pwm > 0):
+                    stop_cm = int(self.cfg.obstacle_stop_cm)
+                    slow_cm = max(stop_cm + 5, int(self.cfg.obstacle_slow_cm))
+                    release_cm = stop_cm + 8
+
+                    if d1_front <= stop_cm:
+                        self._manual_front_blocked = True
+                        self._manual_front_block_until = loop_start + 0.35
+                    elif (
+                        self._manual_front_blocked
+                        and d1_front >= release_cm
+                        and loop_start >= self._manual_front_block_until
+                    ):
+                        self._manual_front_blocked = False
+
+                    if d2_rear <= stop_cm:
+                        self._manual_rear_blocked = True
+                        self._manual_rear_block_until = loop_start + 0.35
+                    elif (
+                        self._manual_rear_blocked
+                        and d2_rear >= release_cm
+                        and loop_start >= self._manual_rear_block_until
+                    ):
+                        self._manual_rear_blocked = False
+
+                    # Front hard clamp (always permits backing away with negative PWM)
+                    if self._manual_front_blocked and (l_pwm > 0 or r_pwm > 0):
                         l_pwm = min(0, l_pwm)
                         r_pwm = min(0, r_pwm)
                         blocked_reason = f"MANUAL_BLOCKED_FRONT ({d1_front}cm)"
-                    if d2_rear < self.cfg.obstacle_stop_cm and (l_pwm < 0 or r_pwm < 0):
+                    elif (
+                        d1_front < slow_cm
+                        and ((l_pwm > 0 and r_pwm >= 0) or (r_pwm > 0 and l_pwm >= 0))
+                    ):
+                        frac = max(0.0, (d1_front - stop_cm) / float(slow_cm - stop_cm))
+                        scale = max(0.25, min(1.0, frac))
+                        l_pwm = int(round(l_pwm * scale))
+                        r_pwm = int(round(r_pwm * scale))
+                        if 0 < l_pwm < self.cfg.min_effective_pwm:
+                            l_pwm = 0
+                        if 0 < r_pwm < self.cfg.min_effective_pwm:
+                            r_pwm = 0
+                        slow_reason = f"MANUAL_SLOW_FRONT ({d1_front}cm)"
+
+                    # Rear hard clamp (always permits pulling forward with positive PWM)
+                    if self._manual_rear_blocked and (l_pwm < 0 or r_pwm < 0):
                         l_pwm = max(0, l_pwm)
                         r_pwm = max(0, r_pwm)
                         blocked_reason = f"MANUAL_BLOCKED_REAR ({d2_rear}cm)"
+                    elif (
+                        d2_rear < slow_cm
+                        and ((l_pwm < 0 and r_pwm <= 0) or (r_pwm < 0 and l_pwm <= 0))
+                    ):
+                        frac = max(0.0, (d2_rear - stop_cm) / float(slow_cm - stop_cm))
+                        scale = max(0.25, min(1.0, frac))
+                        l_pwm = int(round(l_pwm * scale))
+                        r_pwm = int(round(r_pwm * scale))
+                        if -self.cfg.min_effective_pwm < l_pwm < 0:
+                            l_pwm = 0
+                        if -self.cfg.min_effective_pwm < r_pwm < 0:
+                            r_pwm = 0
+                        if not slow_reason:
+                            slow_reason = f"MANUAL_SLOW_REAR ({d2_rear}cm)"
+                else:
+                    self._manual_front_blocked = False
+                    self._manual_rear_blocked = False
+
+                is_blocked_now = bool(blocked_reason)
+                if is_blocked_now and not self._prev_manual_blocked and l_pwm == 0 and r_pwm == 0:
+                    urgent_stop_now = True
+                self._prev_manual_blocked = is_blocked_now
 
                 if blocked_reason:
                     self.pid.status_reason = blocked_reason
+                elif slow_reason:
+                    self.pid.status_reason = slow_reason
                 elif l_pwm == 0 and r_pwm == 0:
                     self.pid.status_reason = "MANUAL_IDLE"
                 else:
                     self.pid.status_reason = "MANUAL_BYPASS_DRIVING" if bypass else "MANUAL_DRIVING"
                 metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
             else:
+                self._prev_manual_blocked = False
                 l_pwm = 0
                 r_pwm = 0
                 self.pid.status_reason = "EMERGENCY_OR_USER_STOP"
@@ -511,7 +600,10 @@ class RobotCartSupervisor:
                 self._frame_cond.notify_all()
 
             out_l, out_r = self._apply_motor_calibration(l_pwm, r_pwm)
-            self.uart.set_motor_pwm(out_l, out_r)
+            if urgent_stop_now:
+                self.uart.send_immediate_stop()
+            else:
+                self.uart.set_motor_pwm(out_l, out_r)
 
             esp_state_now = str(self.uart.get_telemetry().get("esp_state", ""))
             if esp_state_now != self._last_logged_esp_state:

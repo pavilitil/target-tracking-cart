@@ -331,7 +331,7 @@ def test_6_31_settings_persistence_and_reset():
         cfg.corner_wall_cm = 28
         cfg.corner_clear_cm = 72
         cfg.corner_search_enabled = False
-        cfg.invert_left_motor = True
+        cfg.invert_left_motor = False
         assert cfg.save_to_json(spath) is True
 
         cfg2 = CartConfig()
@@ -340,10 +340,11 @@ def test_6_31_settings_persistence_and_reset():
         assert cfg2.corner_wall_cm == 28
         assert cfg2.corner_clear_cm == 72
         assert cfg2.corner_search_enabled is False
-        assert cfg2.invert_left_motor is True
+        assert cfg2.invert_left_motor is False
 
-        # Reset all 31 settings back to defaults
+        # Reset all 31 settings back to defaults (invert_left/right_motor default True)
         assert cfg2.reset_to_defaults(spath, save=True) is True
+        assert cfg2.invert_left_motor is True and cfg2.invert_right_motor is True
         assert cfg2.settings_dict() == CartConfig.default_settings_dict()
     print("[PASS] 6/8 All 31 settings validation, atomic JSON persistence & reset_to_defaults() verified.")
 
@@ -355,6 +356,10 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
     import app as cart_app
 
     sup = cart_app.supervisor
+    # SAFETY: Never open physical /dev/ttyUSB0 or spin real wheels during unit tests!
+    orig_try_connect = sup.uart._try_connect
+    sup.uart._close_serial()
+    sup.uart._try_connect = lambda: False
     sup.start()
     try:
         # Motor trim & polarity inversion
@@ -367,27 +372,62 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
         sup.set_mode("MANUAL")
         sup.set_sensor_bypass(False)
 
-        # Front obstacle < 35 cm -> blocks forward, allows negative
-        sup.uart.set_simulated_distances(20, 160, 150, 150)
+        # Proportional front slowdown in 35..75 cm band (e.g. leg at 45 cm -> slows sharply, not full 200 PWM)
+        sup.uart.set_simulated_distances(45, 160, 150, 150)
+        sup.set_manual_vector(0.0, 1.0, max_pwm=200)
+        time.sleep(0.18)
+        t = sup.get_full_telemetry()
+        assert 0 < t["motors"]["left_pwm"] <= 60 and 0 < t["motors"]["right_pwm"] <= 60, (
+            f"Expected slowdown at 45cm, got {t['motors']}"
+        )
+        assert "SLOW_FRONT" in t["motors"]["status_reason"]
+
+        # Exact threshold <= 35 cm -> hard front stop
+        sup.uart.set_simulated_distances(35, 160, 150, 150)
+        sup.set_manual_vector(0.0, 1.0, max_pwm=200)
+        time.sleep(0.18)
+        t = sup.get_full_telemetry()
+        assert t["motors"]["left_pwm"] == 0 and t["motors"]["right_pwm"] == 0
+        assert "BLOCKED_FRONT" in t["motors"]["status_reason"]
+
+        # Anti-bounce hysteresis: noisy leg jitter 35 -> 39 cm (< 43 cm release) MUST stay blocked!
+        sup.uart.set_simulated_distances(39, 160, 150, 150)
+        sup.set_manual_vector(0.0, 1.0, max_pwm=200)
+        time.sleep(0.15)
+        t = sup.get_full_telemetry()
+        assert t["motors"]["left_pwm"] == 0 and t["motors"]["right_pwm"] == 0
+        assert "BLOCKED_FRONT" in t["motors"]["status_reason"]
+
+        # Reversing away while front is latched MUST still work immediately
+        sup.set_manual_vector(0.0, -1.0, max_pwm=180)
+        time.sleep(0.15)
+        t = sup.get_full_telemetry()
+        assert t["motors"]["left_pwm"] < 0 and t["motors"]["right_pwm"] < 0
+
+        # Clearing well beyond release threshold (>= 43 cm) after 0.35s latch releases forward drive
+        sup.uart.set_simulated_distances(120, 160, 150, 150)
+        time.sleep(0.40)
         sup.set_manual_vector(0.0, 1.0, max_pwm=180)
         time.sleep(0.15)
         t = sup.get_full_telemetry()
-        assert t["motors"]["left_pwm"] <= 0 and t["motors"]["right_pwm"] <= 0
-        assert "BLOCKED_FRONT" in t["motors"]["status_reason"]
+        expected_pwm = int(round(180 * 0.65)) if t["thermal"]["undervoltage"] else 180
+        assert t["motors"]["left_pwm"] == expected_pwm and t["motors"]["right_pwm"] == expected_pwm, (
+            f"Expected {expected_pwm}, got {t['motors']}"
+        )
 
-        # Rear obstacle < 35 cm -> blocks reverse
+        # Rear obstacle <= 35 cm -> blocks reverse
         sup.uart.set_simulated_distances(160, 20, 150, 150)
         sup.set_manual_vector(0.0, -1.0, max_pwm=180)
-        time.sleep(0.15)
+        time.sleep(0.18)
         t = sup.get_full_telemetry()
         assert t["motors"]["left_pwm"] >= 0 and t["motors"]["right_pwm"] >= 0
         assert "BLOCKED_REAR" in t["motors"]["status_reason"]
 
-        # Enable bench sensor bypass -> driving allowed even with D1=20 cm
+        # Enable bench sensor bypass -> clears latches and allows driving even with D1=20 cm
         sup.set_sensor_bypass(True)
         sup.uart.set_simulated_distances(20, 20, 150, 150)
         sup.set_manual_vector(0.0, 1.0, max_pwm=180)
-        time.sleep(0.15)
+        time.sleep(0.18)
         t = sup.get_full_telemetry()
         assert t["motors"]["left_pwm"] > 0 and t["motors"]["right_pwm"] > 0
         assert t["sensor_bypass"] is True
@@ -396,8 +436,8 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
         sup.uart.set_simulated_distances(None, None, None, None)
         sup.set_mode("STOP")
     finally:
-        pass
-    print("[PASS] 7/8 Strict MANUAL 360° Front/Rear clamp, bench bypass & motor calibration verified.")
+        sup.uart._try_connect = orig_try_connect
+    print("[PASS] 7/8 Strict MANUAL 360° Front/Rear clamp, slowdown, hysteresis, bypass & calibration verified.")
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +447,9 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
     import app as cart_app
 
     sup = cart_app.supervisor
+    orig_try_connect = sup.uart._try_connect
+    sup.uart._close_serial()
+    sup.uart._try_connect = lambda: False
     sup.start()
     orig_settings = sup.cfg.settings_dict()
     client = cart_app.app.test_client()
@@ -471,6 +514,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         sup.pid.update_gains(**orig_settings)
         sup.cfg.save_to_json()
         sup.stop()
+        sup.uart._try_connect = orig_try_connect
     print("[PASS] 8/8 Flask 3-tab Web UI, PWA manifest & all REST API endpoints verified.")
 
 

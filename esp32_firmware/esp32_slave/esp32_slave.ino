@@ -67,8 +67,16 @@ constexpr float    SLEW_ACCEL_PER_STEP = 6.0f; // ~600 PWM/sec (~0.42s from 0 to
 constexpr float    SLEW_DECEL_PER_STEP = 10.0f;// ~1000 PWM/sec (~0.25s smooth stop)
 constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/watchdog
 
+// Hardware motor polarity inversion (applied AFTER front/rear obstacle interlock!).
+// NOTE: If you set these to true and flash ESP32, turn OFF invert_left_motor / invert_right_motor
+// in the RPi Web UI ("Система" -> "Мотори..."), otherwise motors will double-invert!
+constexpr bool INVERT_LEFT_MOTOR  = false;
+constexpr bool INVERT_RIGHT_MOTOR = false;
+
 // Safety & Timing Thresholds
-constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward (D1 < 35) & reverse (D2 < 35)
+constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward (D1 <= 35) & reverse (D2 <= 35)
+constexpr uint16_t OBSTACLE_RELEASE_CM = 42;   // Hysteresis release threshold (+7 cm anti-bounce)
+constexpr uint16_t OBSTACLE_CONFIRM_MARGIN_CM = 6; // Confirm leg hit if 25ms re-ping <= 41 cm
 constexpr uint16_t MAX_DISTANCE_CM    = 400;   // Sensor cap when no echo returned
 constexpr uint32_t PULSE_TIMEOUT_US   = 18000; // ~300 cm max wait (18 ms) to keep loop fast
 constexpr uint32_t WATCHDOG_TIMEOUT_MS = 400;  // Stop motors if no command for > 400 ms
@@ -108,7 +116,10 @@ uint32_t lastTelemTimeMs   = 0;
 
 bool     watchdogTripped   = true;
 bool     obstacleBlocked   = false;
+bool     frontLatched      = false;
+bool     rearLatched       = false;
 bool     sensorBypass      = false;
+uint16_t pendingHitCm[NUM_SENSORS] = {200, 200, 200, 200};
 
 char     rxBuf[48];
 uint8_t  rxIdx             = 0;
@@ -154,8 +165,11 @@ void setDriversEnabled(bool enabled) {
   digitalWrite(PIN_R_EN, enabled ? HIGH : LOW);
 }
 
-void applySingleMotorPWM(int16_t pwm, uint8_t rpwmPin, uint8_t rpwmCh, uint8_t lpwmPin, uint8_t lpwmCh) {
+void applySingleMotorPWM(int16_t pwm, bool invertDir, uint8_t rpwmPin, uint8_t rpwmCh, uint8_t lpwmPin, uint8_t lpwmCh) {
   pwm = constrain(pwm, -MAX_PWM, MAX_PWM);
+  if (invertDir) {
+    pwm = -pwm;
+  }
 
   if (abs(pwm) < MIN_STARTING_PWM) {
     writePWMChannel(rpwmPin, rpwmCh, 0);
@@ -206,9 +220,19 @@ void updateMotors() {
     watchdogTripped = false;
   }
 
-  // 2. Check 360° Front (D1 = index 0) & Rear (D2 = index 1) Safety Interlocks
-  bool frontObstacle = (distancesCm[0] < OBSTACLE_STOP_CM);
-  bool rearObstacle  = (distancesCm[1] < OBSTACLE_STOP_CM);
+  // 2. Check 360° Front (D1 = index 0) & Rear (D2 = index 1) Safety Interlocks with hysteresis
+  if (distancesCm[0] <= OBSTACLE_STOP_CM) {
+    frontLatched = true;
+  } else if (distancesCm[0] >= OBSTACLE_RELEASE_CM) {
+    frontLatched = false;
+  }
+  if (distancesCm[1] <= OBSTACLE_STOP_CM) {
+    rearLatched = true;
+  } else if (distancesCm[1] >= OBSTACLE_RELEASE_CM) {
+    rearLatched = false;
+  }
+  bool frontObstacle = frontLatched;
+  bool rearObstacle  = rearLatched;
   bool frontFault    = (missedRiseCount[0] >= SENSOR_FAULT_MISSES);
   bool rearFault     = (missedRiseCount[1] >= SENSOR_FAULT_MISSES);
 
@@ -218,6 +242,8 @@ void updateMotors() {
   if (sensorBypass) {
     sensorFault     = false;
     obstacleBlocked = false;
+    frontLatched    = false;
+    rearLatched     = false;
   } else {
     sensorFault = frontFault || rearFault;
     bool blockedNow = false;
@@ -250,8 +276,8 @@ void updateMotors() {
 
   bool driversActive = !(watchdogTripped && abs(outL) < MIN_STARTING_PWM && abs(outR) < MIN_STARTING_PWM);
   setDriversEnabled(driversActive);
-  applySingleMotorPWM(outL, PIN_L_RPWM, CH_L_RPWM, PIN_L_LPWM, CH_L_LPWM);
-  applySingleMotorPWM(outR, PIN_R_RPWM, CH_R_RPWM, PIN_R_LPWM, CH_R_LPWM);
+  applySingleMotorPWM(outL, INVERT_LEFT_MOTOR,  PIN_L_RPWM, CH_L_RPWM, PIN_L_LPWM, CH_L_LPWM);
+  applySingleMotorPWM(outR, INVERT_RIGHT_MOTOR, PIN_R_RPWM, CH_R_RPWM, PIN_R_LPWM, CH_R_LPWM);
 }
 
 // ============================================================================
@@ -312,24 +338,31 @@ void updateNextSensor() {
     }
   }
 
-  // Anti-spike filter with immediate 25 ms priority re-ping on first < 35 cm hit
-  if (gotRise && rawCm < OBSTACLE_STOP_CM) {
-    if (confirmHits[currentSensorIdx] < 2) {
-      confirmHits[currentSensorIdx]++;
-    }
-    if (confirmHits[currentSensorIdx] == 1) {
+  // Anti-spike filter with 25 ms priority re-ping & ±6 cm confirmation margin for soft legs/clothing
+  if (gotRise && (rawCm <= OBSTACLE_STOP_CM || (confirmHits[currentSensorIdx] == 1 && rawCm <= OBSTACLE_STOP_CM + OBSTACLE_CONFIRM_MARGIN_CM))) {
+    if (confirmHits[currentSensorIdx] == 0) {
+      confirmHits[currentSensorIdx] = 1;
+      pendingHitCm[currentSensorIdx] = rawCm;
       priorityRePing = true;
     } else {
-      distancesCm[currentSensorIdx] = rawCm;
+      confirmHits[currentSensorIdx] = 2;
+      distancesCm[currentSensorIdx] = min(pendingHitCm[currentSensorIdx], rawCm);
       priorityRePing = false;
     }
   } else {
     confirmHits[currentSensorIdx] = 0;
     priorityRePing = false;
     if (gotRise) {
-      distancesCm[currentSensorIdx] = static_cast<uint16_t>(
-        (rawCm * 7 + distancesCm[currentSensorIdx] * 3) / 10
-      );
+      // Fast asymmetric EMA: react rapidly (90%) to approaching obstacle, release smoothly (50%)
+      if (rawCm < distancesCm[currentSensorIdx]) {
+        distancesCm[currentSensorIdx] = static_cast<uint16_t>(
+          (rawCm * 9 + distancesCm[currentSensorIdx] * 1) / 10
+        );
+      } else {
+        distancesCm[currentSensorIdx] = static_cast<uint16_t>(
+          (rawCm + distancesCm[currentSensorIdx]) / 2
+        );
+      }
     }
   }
 
