@@ -410,9 +410,8 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
         sup.set_manual_vector(0.0, 1.0, max_pwm=180)
         time.sleep(0.15)
         t = sup.get_full_telemetry()
-        expected_pwm = int(round(180 * 0.65)) if t["thermal"]["undervoltage"] else 180
-        assert t["motors"]["left_pwm"] == expected_pwm and t["motors"]["right_pwm"] == expected_pwm, (
-            f"Expected {expected_pwm}, got {t['motors']}"
+        assert t["motors"]["left_pwm"] == 180 and t["motors"]["right_pwm"] == 180, (
+            f"Expected full 180 PWM (no undervoltage throttling), got {t['motors']}"
         )
 
         # Rear obstacle <= 35 cm -> blocks reverse
