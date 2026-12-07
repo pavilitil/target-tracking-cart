@@ -399,12 +399,12 @@ class DualPIDCartController:
 
         # 4. 360° Ultrasonic Safety & Obstacle Avoidance Layer (unless bench sensor_bypass is active)
         if not sensor_bypass:
-            if d1_front < self.cfg.obstacle_stop_cm:
+            if d1_front <= self.cfg.obstacle_stop_cm:
                 if raw_linear > 0:
                     raw_linear = 0.0
                 if self._smooth_linear > 0:
                     self._smooth_linear = 0.0
-                self.status_reason = f"OBSTACLE_FRONT_STOP ({d1_front}cm < {self.cfg.obstacle_stop_cm}cm)"
+                self.status_reason = f"OBSTACLE_FRONT_STOP ({d1_front}cm <= {self.cfg.obstacle_stop_cm}cm)"
             elif d1_front < self.cfg.obstacle_slow_cm and raw_linear > 0 and self._nav_state != "PASS_CORNER":
                 scale = (d1_front - self.cfg.obstacle_stop_cm) / float(
                     max(1, self.cfg.obstacle_slow_cm - self.cfg.obstacle_stop_cm)
@@ -412,13 +412,13 @@ class DualPIDCartController:
                 raw_linear *= max(0.0, min(1.0, scale))
                 self.status_reason = f"OBSTACLE_SLOWDOWN ({d1_front}cm)"
 
-            if d2_rear < self.cfg.obstacle_stop_cm:
+            if d2_rear <= self.cfg.obstacle_stop_cm:
                 if raw_linear < 0:
                     raw_linear = 0.0
                 if self._smooth_linear < 0:
                     self._smooth_linear = 0.0
                 if "OBSTACLE_FRONT" not in self.status_reason:
-                    self.status_reason = f"OBSTACLE_REAR_STOP ({d2_rear}cm < {self.cfg.obstacle_stop_cm}cm)"
+                    self.status_reason = f"OBSTACLE_REAR_STOP ({d2_rear}cm <= {self.cfg.obstacle_stop_cm}cm)"
 
             # Gentle side obstacle avoidance nudge when moving forward
             if raw_linear > 15.0 and self._nav_state == "NONE":
@@ -461,12 +461,12 @@ class DualPIDCartController:
 
         # Final 360° safety guarantee on wheel outputs
         if not sensor_bypass:
-            if d1_front < self.cfg.obstacle_stop_cm:
+            if d1_front <= self.cfg.obstacle_stop_cm:
                 if left_pwm > 0:
                     left_pwm = 0
                 if right_pwm > 0:
                     right_pwm = 0
-            if d2_rear < self.cfg.obstacle_stop_cm:
+            if d2_rear <= self.cfg.obstacle_stop_cm:
                 if left_pwm < 0:
                     left_pwm = 0
                 if right_pwm < 0:

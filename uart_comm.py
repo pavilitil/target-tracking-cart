@@ -31,6 +31,7 @@ class UARTBridge:
     def __init__(self, config: CartConfig = CONFIG) -> None:
         self.cfg = config
         self._lock = threading.Lock()
+        self._serial_write_lock = threading.Lock()
         self._ser: Optional[serial.Serial] = None
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -114,7 +115,8 @@ class UARTBridge:
         frame = self.format_cmd_frame(0, 0, bypass)
         if ser is not None:
             try:
-                ser.write((frame + "\n").encode("ascii"))
+                with self._serial_write_lock:
+                    ser.write((frame + "\n").encode("ascii"))
                 with self._lock:
                     self._last_tx_frame = frame
                     self._tx_count += 1
@@ -243,7 +245,8 @@ class UARTBridge:
             self._simulation_mode = True
         if ser is not None:
             try:
-                ser.write(b"<CMD,0,0>\n")
+                with self._serial_write_lock:
+                    ser.write(b"<CMD,0,0>\n")
                 ser.close()
             except Exception:
                 pass
@@ -302,7 +305,7 @@ class UARTBridge:
 
             if bypass:
                 self._esp_state = "SIM_BYPASS"
-            elif min(d1, d2) < self.cfg.obstacle_stop_cm:
+            elif min(d1, d2) <= self.cfg.obstacle_stop_cm:
                 self._esp_state = "SIM_OBSTACLE"
             elif l_pwm == 0 and r_pwm == 0:
                 self._esp_state = "SIM_STOP"
@@ -345,7 +348,8 @@ class UARTBridge:
                         ser = self._ser
                     frame = self.format_cmd_frame(l_pwm, r_pwm, bypass)
                     if ser is not None:
-                        ser.write((frame + "\n").encode("ascii"))
+                        with self._serial_write_lock:
+                            ser.write((frame + "\n").encode("ascii"))
                         with self._lock:
                             self._last_tx_frame = frame
                             self._tx_count += 1
