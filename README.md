@@ -1,134 +1,118 @@
-# 🤖 Target Tracking Assistant Cart (Роботизований візок-помічник)
+# Target Tracking Assistant Cart
 
-Автономна мобільна 4WD-платформа, яка розпізнає та супроводжує конкретного власника на дистанції **1.0–1.5 м**, перевозить вантаж **5–10 кг**, має круговий **360° захист від перешкод (< 35 см)** та керується з браузера смартфона або ноутбука.
+Автономна 4WD-платформа, яка розпізнає та супроводжує зареєстрованого оператора на дистанції 1.0–1.5 м, перевозить вантаж 5–10 кг, зупиняється перед перешкодами (< 35 см) та керується через браузер з телефону чи ноутбука.
 
----
+## Залізо
 
-## 💻 Швидкий запуск на ноутбуці (Windows / Linux / macOS — для розробки й тестів)
+- **Master:** Raspberry Pi 4 (Debian 64-bit) + CSI-камера Waveshare OV5647 (`60.6°` FOV, `640x480 @ 30 FPS`).
+- **Slave:** ESP32 DevKit V1 (30-pin), підключення по USB UART (`/dev/ttyUSB0`, `115200 baud`).
+- **Привід:** 2× L298N (2 кГц PWM) + 4× JGY-370 12V 160 RPM (4WD).
+- **Датчики (360°):** D1 спереду (`US-025A`, 3.3V), D2 ззаду / D3 зліва / D4 справа (`HC-SR04`).
 
-Для розробки, верстки Web UI та тестування логіки **не потрібні** ні Raspberry Pi, ні ESP32, ні CSI-камера:
-- Якщо веб-камера ноутбука підключена — система автоматично візьме її (`OPENCV`), інакше запустить вбудований **`DEMO_SIMULATOR`** із рухомою моделлю людини.
-- Якщо ESP32 не підключено по USB — UART автоматично переходить у **`SIM MODE`** із віртуальними 360° датчиками.
+Детальна розпіновка й обмеження живлення/GPIO — у [PINOUT.md](PINOUT.md).
 
-### 1. Клонування репозиторію
+## Запуск на ноутбуці (розробка й тести)
+
+Працює без Raspberry Pi, ESP32 та CSI-камери: якщо є вебкамера, бере її через OpenCV, інакше вмикає `DEMO_SIMULATOR`. Без підключеного ESP32 UART-модуль переходить у режим симуляції.
+
 ```bash
 git clone https://github.com/pavilitil/target-tracking-cart.git
 cd target-tracking-cart
 ```
 
-### 2. Створення `venv` і встановлення залежностей
+Windows (PowerShell):
 
-**Windows (PowerShell):**
 ```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-# CPU-версія PyTorch (не качає зайві 3+ ГБ CUDA, якщо немає NVIDIA GPU)
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt ncnn
 ```
 
-**Linux / macOS:**
+Linux / macOS:
+
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install --upgrade pip
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt ncnn
 ```
 
-### 3. Перевірка (8 наборів автотестів) і запуск сервера
-```bash
-# Автотести (ПІД, 360° захист, FUSED_US, обхід кутів, розворот 180°, Re-ID, UART, API)
-python test_system.py
+Тести та запуск:
 
-# Запуск веб-сервера
+```bash
+python test_system.py
 python app.py
 ```
 
-Відкрийте у браузері: **http://127.0.0.1:5000**
+Інтерфейс піднімається на `http://127.0.0.1:5000`. У ручному режимі працює керування з `WASD` / стрілок, `Space` — зупинка.
 
-> **Гарячі клавіші на ноутбуці (у режимі «Ручний»):** `W A S D` або стрілки — керування, `Пробіл` — миттєвий **СТОП**.
+## Запуск на Raspberry Pi 4
 
----
+1. Встановити системні пакети й додати користувача в групи `dialout` і `video`:
 
-## 🍓 Запуск з нуля на Raspberry Pi 4 (64-bit, CSI-камера OV5647)
+   ```bash
+   sudo apt update
+   sudo apt install -y python3-picamera2 rpicam-apps python3-venv python3-pip git libopenblas-dev libgl1
+   sudo usermod -aG dialout,video "$USER"
+   ```
 
-### 1. Системні пакети та права на USB/камеру
-```bash
-sudo apt update
-sudo apt install -y python3-picamera2 rpicam-apps python3-venv python3-pip git libopenblas-dev libgl1
-sudo usermod -aG dialout,video "$USER"
-```
+2. Увімкнути CSI-камеру OV5647 та перезавантажити плату:
 
-### 2. Увімкнення драйвера CSI-камери Waveshare OV5647
-```bash
-cd /home/pi/target-tracking-cart
-chmod +x enable_camera.sh run.sh
-sudo ./enable_camera.sh
-sudo reboot
-```
-Після перезавантаження перевірте, що камера визначена:
-```bash
-rpicam-hello --list-cameras
-```
+   ```bash
+   cd /home/pi/target-tracking-cart
+   chmod +x enable_camera.sh run.sh
+   sudo ./enable_camera.sh
+   sudo reboot
+   ```
 
-### 3. Віртуальне середовище (`--system-site-packages` обов'язково для `picamera2`!)
-```bash
-cd /home/pi/target-tracking-cart
-python3 -m venv --system-site-packages venv
-./venv/bin/pip install --upgrade pip
-./venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-./venv/bin/pip install -r requirements.txt ncnn
-```
-*(Або просто запустіть `./run.sh` — скрипт автоматично виконає ці кроки при першому запуску.)*
+   Перевірка після перезавантаження: `rpicam-hello --list-cameras`.
 
-### 4. Експорт моделі YOLOv8n у швидкий формат NCNN (для ARM64)
-```bash
-cd /home/pi/target-tracking-cart
-mkdir -p models
-./venv/bin/python -c "from ultralytics import YOLO; m = YOLO('models/yolov8n.pt'); m.export(format='ncnn', imgsz=320)"
-```
+3. Створити `venv` із `--system-site-packages` (потрібно для `picamera2`) — або просто запустити `./run.sh`, який зробить це сам при першому старті:
 
-### 5. Перевірка та запуск
-```bash
-./venv/bin/python test_system.py
-./run.sh
-```
-Веб-інтерфейс доступний з будь-якого телефону/ноутбука в тій же Wi-Fi мережі:
-**`http://<IP_Raspberry_Pi>:5000`** *(дізнатися IP на RPi: `hostname -I`)*.
+   ```bash
+   python3 -m venv --system-site-packages venv
+   ./venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+   ./venv/bin/pip install -r requirements.txt ncnn
+   ```
 
-### 6. (Опціонально) Автозапуск після ввімкнення живлення (`systemd`)
+4. Експортувати `YOLOv8n` у формат NCNN під ARM64:
+
+   ```bash
+   mkdir -p models
+   ./venv/bin/python -c "from ultralytics import YOLO; YOLO('models/yolov8n.pt').export(format='ncnn', imgsz=320)"
+   ```
+
+5. Прогнати тести й запустити сервер:
+
+   ```bash
+   ./venv/bin/python test_system.py
+   ./run.sh
+   ```
+
+   Web UI доступний у локальній мережі за адресою `http://<IP_RPi>:5000` (IP можна подивитися через `hostname -I`).
+
+### Автозапуск через systemd
+
 ```bash
 sudo cp /home/pi/target-tracking-cart/robot-cart.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now robot-cart.service
-# Перевірити статус / логи:
-sudo systemctl status robot-cart.service
 ```
 
----
+## Прошивка ESP32
 
-## 🔌 Прошивка ESP32 та схема підключення
+Скетч лежить у [esp32_firmware/esp32_slave/esp32_slave.ino](esp32_firmware/esp32_slave/esp32_slave.ino) (плата `ESP32 Dev Module`). Підтримує ESP32 Arduino Core v2.x і v3.x, блокування руху вперед/назад при дистанції `<= 35 см` (гістерезис до `42 см`), watchdog `400 мс` і стендовий байпас `<CMD,L,R,1>`.
 
-- **Прошивка Slave (Arduino IDE / PlatformIO):** [`esp32_firmware/esp32_slave/esp32_slave.ino`](esp32_firmware/esp32_slave/esp32_slave.ino)
-  - Плата: `ESP32 Dev Module` (DevKit V1 30-pin), порт USB `/dev/ttyUSB0` @ `115200 baud`.
-  - Привід: **2× L298N (2 кГц PWM)** + **4× JGY-370 12V 160 RPM (4WD)**.
-  - Датчики 360°: **D1 Перед (`US-025A`, 3.3V)**, **D2 Зад (`HC-SR04`)**, **D3 Ліво (`HC-SR04`)**, **D4 Право (`HC-SR04`)**.
-  - Апаратні захисти: блокування вперед (`D1 < 35 см`), блокування назад (`D2 < 35 см`), Watchdog `400 мс`, стендовий байпас `<CMD,L,R,1>`.
-- **Детальна розпіновка:** [`PINOUT.md`](PINOUT.md)
-- **Інженерні правила живлення/GPIO/терміки RPi4:** [`RPI4_DATASHEET_RULES.md`](RPI4_DATASHEET_RULES.md)
+## Структура
 
----
-
-## 🗂️ Огляд структури коду (що де лежить)
-
-| Файл | Призначення |
+| Файл | Опис |
 | :--- | :--- |
-| `app.py` | Головний цикл керування (30 FPS) + Flask сервер (`:5000`), REST API та PWA `/manifest.json` |
-| `config.py` | Усі **31 налаштувань** системи (`settings.json`), валідація та скидання до заводських |
-| `vision_tracker.py` | Камера (`Picamera2`/`OpenCV`/`DEMO`), `YOLOv8n-NCNN`, Alpha-Beta фільтр, 360° Re-ID сканер (`operators.json`), Thermal Guard (`SLEEP_IDLE`/`ECO_IDLE`) |
-| `pid_controller.py` | Dual PID (курс + дистанція), Sensor Fusion (`FUSED_US`), обхід кутів (`PASS_CORNER`), авто-розворот 180° (`SEARCH_PIVOT`), 360° захист |
-| `uart_comm.py` | Обмін із ESP32 `<CMD,L,R[,1]>` / `<STAT,D1,D2,D3,D4,STATE>`, швидкий `STOP < 10 мс`, автоперепідключення |
-| `templates/index.html`, `static/` | 3-вкладковий темний Web UI («Пульт / Датчики / Система»), 360° радар, джойстик/кнопки/`WASD`, 31 параметр і діагностика |
-| `test_system.py` | 8 наборів автотестів — запускайте після будь-яких змін! |
+| `app.py` | Цикл керування (30 FPS), Flask-сервер (`:5000`), REST API та PWA-маніфест |
+| `config.py` | 31 параметр системи, збереження в `settings.json`, валідація та скидання |
+| `vision_tracker.py` | Захоплення відео (`Picamera2` / OpenCV / `DEMO_SIMULATOR`), `YOLOv8n-NCNN`, Alpha-Beta фільтр, HSV Re-ID (`operators.json`), контроль нагріву CPU |
+| `pid_controller.py` | Два ПІД-регулятори (курс і дистанція), `FUSED_US`, обхід кутів (`PASS_CORNER`), розворот пошуку (`SEARCH_PIVOT`), 360° захист |
+| `uart_comm.py` | Протокол `<CMD,L,R[,1]>` / `<STAT,D1,D2,D3,D4,STATE>`, пріоритетний `STOP`, автоперепідключення |
+| `templates/`, `static/` | Web UI / PWA з трьома вкладками (пульт, датчики, система), радаром, джойстиком і діагностикою |
+| `esp32_firmware/esp32_slave/` | Прошивка ESP32 для L298N (2 кГц PWM) та ультразвукових датчиків |
+| `test_system.py` | Набір юніт- та API-тестів |

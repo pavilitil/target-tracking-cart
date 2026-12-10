@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Target Tracking Assistant Cart — Master High-Level Brain & Flask Web UI
+Target Tracking Assistant Cart — Raspberry Pi 4 control loop & Flask Web UI
 Runs on Raspberry Pi 4 (Debian 64-bit, Python 3.13) on port 5000.
 """
 

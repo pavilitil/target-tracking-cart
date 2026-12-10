@@ -20,4 +20,4 @@ Two-loop autonomous target-tracking assistant cart (follows a registered operato
 - `esp32_firmware/esp32_slave/esp32_slave.ino` — ESP32 C++ firmware (2 kHz L298N PWM, 4WD, 360° D1 front + D2 rear interlock, `<CMD,L,R,1>` bench bypass, `400 ms` watchdog).
 - `robot-cart.service` — `systemd` unit template for auto-start on boot.
 - `test_system.py` — 8-suite automated verification suite.
-- `RPI4_DATASHEET_RULES.md` — Mandatory Raspberry Pi 4 Model B Datasheet (Release 1.1) hardware, GPIO, USB current (1.1A), and thermal rules.
+- `PINOUT.md` — ESP32 / L298N / ultrasonic wiring and RPi4 hardware limits.
