@@ -11,8 +11,6 @@ if ! grep -q "^dtoverlay=ov5647" "$CFG"; then
     echo "dtoverlay=ov5647" >> "$CFG"
 fi
 
-echo "========================================================"
-echo "✅ Драйвер камери Waveshare OV5647 (dtoverlay=ov5647) увімкнено у $CFG!"
-echo "Тепер виконайте перезавантаження: sudo reboot"
-echo "========================================================"
+echo "Драйвер камери Waveshare OV5647 (dtoverlay=ov5647) увімкнено у $CFG."
+echo "Перезавантажте систему: sudo reboot"
 
