@@ -100,6 +100,57 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now robot-cart.service
 ```
 
+## Підключення по SSH
+
+SSH-сервер можна увімкнути одразу під час запису SD-карти в Raspberry Pi Imager (*Services → Enable SSH*) або на самій платі:
+
+```bash
+sudo systemctl enable --now ssh
+```
+
+Підключення з ПК чи ноутбука в тій самій мережі (Windows PowerShell, Linux, macOS):
+
+```bash
+ssh pi@pi.local
+```
+
+Якщо `.local` (mDNS) не резолвиться в мережі, дізнайся IP на Raspberry Pi командою `hostname -I` (або в таблиці клієнтів роутера) і підключайся за адресою:
+
+```bash
+ssh pi@<IP_RPi>
+```
+
+### Вхід за SSH-ключем (без пароля)
+
+Linux / macOS:
+
+```bash
+ssh-keygen -t ed25519
+ssh-copy-id pi@pi.local
+```
+
+Windows (PowerShell):
+
+```powershell
+ssh-keygen -t ed25519
+type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh pi@pi.local "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+```
+
+### Remote SSH в IDE та тунель для Web UI
+
+- **VS Code (Remote - SSH):** підключитися до `pi@pi.local` (або `pi@<IP_RPi>`) і відкрити папку `/home/pi/target-tracking-cart`.
+- **SSH-тунель до Web UI** (якщо прямий доступ до `:5000` обмежений):
+  ```bash
+  ssh -L 5000:127.0.0.1:5000 pi@pi.local
+  ```
+  Після підключення інтерфейс доступний локально на `http://127.0.0.1:5000`.
+- **Керування сервісом по SSH:**
+  ```bash
+  sudo systemctl status robot-cart.service
+  journalctl -u robot-cart.service -f
+  sudo systemctl restart robot-cart.service
+  ```
+
 ## Прошивка ESP32
 
 Скетч лежить у [esp32_firmware/esp32_slave/esp32_slave.ino](esp32_firmware/esp32_slave/esp32_slave.ino) (плата `ESP32 Dev Module`). Підтримує ESP32 Arduino Core v2.x і v3.x, блокування руху вперед/назад при дистанції `<= 35 см` (гістерезис до `42 см`), watchdog `400 мс` і стендовий байпас `<CMD,L,R,1>`.
