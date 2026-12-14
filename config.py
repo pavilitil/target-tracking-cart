@@ -115,8 +115,8 @@ class CartConfig:
     max_pwm: int = 255
     min_effective_pwm: int = 38         # Realistic JGY-370 worm-gear breakaway threshold via L298N
     motor_trim: float = 0.0             # -0.25..+0.25 balance left vs right gearbox friction
-    invert_left_motor: bool = True      # Matches current 4WD L298N chassis wiring (+PWM = forward)
-    invert_right_motor: bool = True     # Disable in UI if wires swapped or INVERT_* enabled on ESP32
+    invert_left_motor: bool = False     # Hardware polarity handled on ESP32 AFTER obstacle interlock
+    invert_right_motor: bool = False    # Only enable here if ESP32 INVERT_* is false & wires swapped
 
     # --- UART Communication (RPi <-> ESP32) ---
     serial_port: str = "/dev/ttyUSB0"

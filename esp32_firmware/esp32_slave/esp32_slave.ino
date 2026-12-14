@@ -26,6 +26,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <driver/gpio.h>
 
 // ============================================================================
 // 1. SAFE PINOUT CONFIGURATION (ESP32 DevKit V1 30-Pin)
@@ -44,9 +45,9 @@ constexpr uint8_t PIN_R_EN   = 13;  // Enable -> ENA + ENB (remove stock jumpers
 
 // 4x 360° Ultrasonic Sensors:
 //   0 = Front (D1 · US-025A, 3.3V direct)
-//   1 = Rear  (D2 · HC-SR04, 5V + 2kOhm series on ECHO)
-//   2 = Left  (D3 · HC-SR04, 5V + 2kOhm series on ECHO)
-//   3 = Right (D4 · HC-SR04, 5V + 2kOhm series on ECHO)
+//   1 = Rear  (D2 · HC-SR04, 5V + 1k/2k divider on ECHO -> 3.3V)
+//   2 = Left  (D3 · HC-SR04, 5V + 1k/2k divider on ECHO -> 3.3V)
+//   3 = Right (D4 · HC-SR04, 5V + 1k/2k divider on ECHO -> 3.3V)
 constexpr uint8_t NUM_SENSORS = 4;
 
 constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 17, 18, 19};
@@ -68,10 +69,11 @@ constexpr float    SLEW_DECEL_PER_STEP = 10.0f;// ~1000 PWM/sec (~0.25s smooth s
 constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/watchdog
 
 // Hardware motor polarity inversion (applied AFTER front/rear obstacle interlock!).
-// NOTE: If you set these to true and flash ESP32, turn OFF invert_left_motor / invert_right_motor
-// in the RPi Web UI ("Система" -> "Мотори..."), otherwise motors will double-invert!
-constexpr bool INVERT_LEFT_MOTOR  = false;
-constexpr bool INVERT_RIGHT_MOTOR = false;
+// Matches current 4WD L298N chassis wiring so UART <CMD,+L,+R> ALWAYS means physical forward
+// and <CMD,-L,-R> ALWAYS means physical reverse (keeping D1 front / D2 rear interlocks aligned).
+// Keep invert_left_motor / invert_right_motor OFF on RPi to avoid double inversion!
+constexpr bool INVERT_LEFT_MOTOR  = true;
+constexpr bool INVERT_RIGHT_MOTOR = true;
 
 // Safety & Timing Thresholds
 constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward (D1 <= 35) & reverse (D2 <= 35)
@@ -114,6 +116,7 @@ uint32_t lastControlTimeMs = 0;
 uint32_t lastSensorTimeMs  = 0;
 uint32_t lastTelemTimeMs   = 0;
 
+bool     hasReceivedCmd    = false;
 bool     watchdogTripped   = true;
 bool     obstacleBlocked   = false;
 bool     frontLatched      = false;
@@ -210,8 +213,8 @@ float slewStep(float currentVal, float targetVal, bool emergencyBrake) {
 void updateMotors() {
   uint32_t now = millis();
 
-  // 1. Check Watchdog (400 ms timeout) — always clears sensorBypass on disconnect
-  if (now - lastCmdTimeMs > WATCHDOG_TIMEOUT_MS) {
+  // 1. Check Watchdog (400 ms timeout) — stays tripped until first valid RPi command arrives
+  if (!hasReceivedCmd || (now - lastCmdTimeMs > WATCHDOG_TIMEOUT_MS)) {
     watchdogTripped = true;
     sensorBypass    = false;
     targetLeftPWM   = 0;
@@ -288,13 +291,16 @@ volatile uint32_t echoRiseUs[NUM_SENSORS]     = {0, 0, 0, 0};
 volatile uint32_t echoDurationUs[NUM_SENSORS] = {0, 0, 0, 0};
 volatile bool     echoReady[NUM_SENSORS]      = {false, false, false, false};
 volatile bool     echoRisingSeen[NUM_SENSORS] = {false, false, false, false};
+volatile bool     echoPulseActive[NUM_SENSORS]= {false, false, false, false};
 
 void IRAM_ATTR onEchoChange(uint8_t idx) {
   portENTER_CRITICAL_ISR(&echoMux);
-  if (digitalRead(ECHO_PINS[idx]) == HIGH) {
+  if (gpio_get_level(static_cast<gpio_num_t>(ECHO_PINS[idx])) == 1) {
     echoRiseUs[idx] = micros();
     echoRisingSeen[idx] = true;
-  } else {
+    echoPulseActive[idx] = true;
+  } else if (echoPulseActive[idx]) {
+    echoPulseActive[idx] = false;
     uint32_t dt = micros() - echoRiseUs[idx];
     if (dt < PULSE_TIMEOUT_US) {
       echoDurationUs[idx] = dt;
@@ -344,9 +350,12 @@ void updateNextSensor() {
       confirmHits[currentSensorIdx] = 1;
       pendingHitCm[currentSensorIdx] = rawCm;
       priorityRePing = true;
-    } else {
+    } else if (confirmHits[currentSensorIdx] == 1) {
       confirmHits[currentSensorIdx] = 2;
       distancesCm[currentSensorIdx] = min(pendingHitCm[currentSensorIdx], rawCm);
+      priorityRePing = false;
+    } else {
+      distancesCm[currentSensorIdx] = rawCm;
       priorityRePing = false;
     }
   } else {
@@ -374,6 +383,7 @@ void updateNextSensor() {
   portENTER_CRITICAL(&echoMux);
   echoReady[currentSensorIdx] = false;
   echoRisingSeen[currentSensorIdx] = false;
+  echoPulseActive[currentSensorIdx] = false;
   portEXIT_CRITICAL(&echoMux);
 
   digitalWrite(TRIG_PINS[currentSensorIdx], LOW);
@@ -417,9 +427,12 @@ void parseCommandFrame(const char* frame) {
     return;
   }
 
-  targetLeftPWM  = constrain(static_cast<int16_t>(lVal), -MAX_PWM, MAX_PWM);
-  targetRightPWM = constrain(static_cast<int16_t>(rVal), -MAX_PWM, MAX_PWM);
+  long clampedL = constrain(lVal, -static_cast<long>(MAX_PWM), static_cast<long>(MAX_PWM));
+  long clampedR = constrain(rVal, -static_cast<long>(MAX_PWM), static_cast<long>(MAX_PWM));
+  targetLeftPWM  = static_cast<int16_t>(clampedL);
+  targetRightPWM = static_cast<int16_t>(clampedR);
   sensorBypass   = parsedBypass;
+  hasReceivedCmd = true;
   lastCmdTimeMs  = millis();
 }
 
@@ -503,8 +516,10 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(ECHO_PINS[2]), isrEcho2, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ECHO_PINS[3]), isrEcho3, CHANGE);
 
-  setDriversEnabled(true);
-  lastCmdTimeMs = millis();
+  // Keep motor drivers disabled until the first valid <CMD,...> arrives from RPi
+  setDriversEnabled(false);
+  hasReceivedCmd = false;
+  lastCmdTimeMs = 0;
 }
 
 void loop() {

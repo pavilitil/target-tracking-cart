@@ -31,6 +31,7 @@ class UARTBridge:
     def __init__(self, config: CartConfig = CONFIG) -> None:
         self.cfg = config
         self._lock = threading.Lock()
+        self._conn_lock = threading.Lock()
         self._serial_write_lock = threading.Lock()
         self._ser: Optional[serial.Serial] = None
         self._running = False
@@ -124,10 +125,15 @@ class UARTBridge:
                 pass
         self._urgent_tx_event.set()
 
+    def is_simulation_mode(self) -> bool:
+        with self._lock:
+            return self._simulation_mode
+
     def reconnect(self) -> bool:
         """Closes any existing port and immediately attempts to connect to ESP32."""
-        self._close_serial()
-        ok = self._try_connect()
+        with self._conn_lock:
+            self._close_serial()
+            ok = self._try_connect()
         logger.info("Manual ESP32 UART reconnect result: connected=%s", ok)
         return ok
 
@@ -237,8 +243,10 @@ class UARTBridge:
                 self._esp_state = "SIM_OK"
         return False
 
-    def _close_serial(self) -> None:
+    def _close_serial(self, expected_ser: Optional[serial.Serial] = None) -> None:
         with self._lock:
+            if expected_ser is not None and self._ser is not expected_ser:
+                return
             ser = self._ser
             self._ser = None
             self._connected = False
@@ -324,10 +332,12 @@ class UARTBridge:
             if urgent:
                 self._urgent_tx_event.clear()
 
-            if self._simulation_mode:
+            if self.is_simulation_mode():
                 if now - last_reconnect_attempt >= 2.5:
                     last_reconnect_attempt = now
-                    if self._try_connect():
+                    with self._conn_lock:
+                        connected_now = self._try_connect()
+                    if connected_now:
                         rx_partial = ""
                         continue
 
@@ -338,6 +348,7 @@ class UARTBridge:
                 continue
 
             # Hardware UART mode
+            ser_in_use = None
             try:
                 if urgent or (now - last_tx >= tx_period):
                     last_tx = now
@@ -346,6 +357,7 @@ class UARTBridge:
                         r_pwm = self._cmd_right_pwm
                         bypass = self._sensor_bypass
                         ser = self._ser
+                    ser_in_use = ser
                     frame = self.format_cmd_frame(l_pwm, r_pwm, bypass)
                     if ser is not None:
                         with self._serial_write_lock:
@@ -356,6 +368,7 @@ class UARTBridge:
 
                 with self._lock:
                     ser = self._ser
+                ser_in_use = ser
                 if ser is not None and ser.in_waiting > 0:
                     chunk = ser.read(ser.in_waiting).decode("ascii", errors="ignore")
                     rx_partial += chunk
@@ -369,5 +382,5 @@ class UARTBridge:
 
             except Exception as exc:
                 logger.warning("UART link lost (%s) — switching to Simulation Mode", exc)
-                self._close_serial()
+                self._close_serial(expected_ser=ser_in_use)
                 rx_partial = ""

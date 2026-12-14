@@ -114,6 +114,14 @@ def test_1_dual_pid_fused_us_and_360_safety():
         sensors_cm=(220, 200, 150, 150), now=t0 + 0.30
     )
     assert l_hold > 0 and r_hold > 0 and "OCCLUSION_HOLD" in ctrl_occ.status_reason
+    # 1h. FUSED_US guard: far wall behind close person (between legs) must NOT pull distance outward!
+    ctrl_close = DualPIDCartController(CartConfig())
+    l_cl, r_cl, m_cl = ctrl_close.compute_auto_command(
+        detected=True, cx=320, cy=240, box_height=410,
+        sensors_cm=(175, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0
+    )
+    assert m_cl["distance_source"] == "CAMERA", f"Far US reading must not override close camera target: {m_cl}"
+    assert l_cl <= 0 and r_cl <= 0, f"Cart must not accelerate forward into close person: L={l_cl}, R={r_cl}"
     print("[PASS] 1/8 Dual PID, FUSED_US, 360° Front+Rear safety, TTC, Crouch & Occlusion verified.")
 
 
@@ -163,6 +171,36 @@ def test_2_corridor_pass_corner_and_search_pivot():
             sensors_cm=(200, 200, 160, 95), now=t + 5.2 + step * 0.05
         )
     assert l == 0 and r == 0 and ctrl.status_reason == "TARGET_LOST_SOFT_STOP"
+    # Stale exit_dir clears after target stays stably centered >= 1.0 s (no surprise pivot in open room)
+    ctrl2 = DualPIDCartController(cfg)
+    ctrl2.compute_auto_command(
+        detected=True, cx=120, cy=240, box_height=240,
+        sensors_cm=(200, 200, 160, 160), vx=-90.0, v_box_height=0.0, now=300.0
+    )
+    for step in range(4):
+        ctrl2.compute_auto_command(
+            detected=True, cx=320, cy=240, box_height=240,
+            sensors_cm=(200, 200, 160, 160), vx=0.0, v_box_height=0.0, now=300.5 + step * 0.4
+        )
+    l_c, r_c, m_c = ctrl2.compute_auto_command(
+        detected=False, cx=320, cy=240, box_height=0,
+        sensors_cm=(200, 200, 160, 160), now=303.0
+    )
+    assert l_c == 0 and r_c == 0 and m_c["nav_state"] == "NONE", (
+        f"Stale exit_dir should have cleared after staying centered: L={l_c}, R={r_c}, m={m_c}"
+    )
+
+    # Tight side wall (< 20 cm) blocks tank pivot to prevent corner scraping
+    ctrl3 = DualPIDCartController(cfg)
+    ctrl3.compute_auto_command(
+        detected=True, cx=560, cy=240, box_height=220,
+        sensors_cm=(200, 200, 160, 100), vx=120.0, v_box_height=0.0, now=400.0
+    )
+    l_blk, r_blk, _ = ctrl3.compute_auto_command(
+        detected=False, cx=560, cy=240, box_height=0,
+        sensors_cm=(200, 200, 15, 100), now=400.6
+    )
+    assert l_blk == 0 and r_blk == 0 and "BLOCKED_SIDE" in ctrl3.status_reason
     print("[PASS] 2/8 Corridor navigation (PASS_CORNER -> SEARCH_PIVOT 180° -> safe stop) verified.")
 
 
@@ -301,6 +339,24 @@ def test_5_uart_protocol_and_sensor_bypass():
     bridge._last_rx_time = 10.0
     assert bridge.is_rx_stale(now=11.0) is True
     assert bridge.get_sensors_tuple() == (0, 0, 0, 0)
+    # Reconnect race guard: closing an old serial handle must NOT close a newly connected handle
+    class _FakeSer:
+        def __init__(self):
+            self.closed = False
+        def write(self, _data):
+            pass
+        def close(self):
+            self.closed = True
+
+    old_ser = _FakeSer()
+    new_ser = _FakeSer()
+    bridge._ser = new_ser
+    bridge._connected = True
+    bridge._simulation_mode = False
+    bridge._close_serial(expected_ser=old_ser)
+    assert bridge._ser is new_ser and bridge._connected is True and not new_ser.closed
+    bridge._close_serial(expected_ser=new_ser)
+    assert bridge._ser is None and bridge.is_simulation_mode() is True and new_ser.closed
     print("[PASS] 5/8 UART protocol (<CMD,L,R[,1]>), 360° STAT, Fast STOP & RX stale fail-safe verified.")
 
 
@@ -331,7 +387,7 @@ def test_6_31_settings_persistence_and_reset():
         cfg.corner_wall_cm = 28
         cfg.corner_clear_cm = 72
         cfg.corner_search_enabled = False
-        cfg.invert_left_motor = False
+        cfg.invert_left_motor = True
         assert cfg.save_to_json(spath) is True
 
         cfg2 = CartConfig()
@@ -340,11 +396,11 @@ def test_6_31_settings_persistence_and_reset():
         assert cfg2.corner_wall_cm == 28
         assert cfg2.corner_clear_cm == 72
         assert cfg2.corner_search_enabled is False
-        assert cfg2.invert_left_motor is False
+        assert cfg2.invert_left_motor is True
 
-        # Reset all 31 settings back to defaults (invert_left/right_motor default True)
+        # Reset all 31 settings back to defaults (invert_left/right_motor default False; ESP32 handles inversion)
         assert cfg2.reset_to_defaults(spath, save=True) is True
-        assert cfg2.invert_left_motor is True and cfg2.invert_right_motor is True
+        assert cfg2.invert_left_motor is False and cfg2.invert_right_motor is False
         assert cfg2.settings_dict() == CartConfig.default_settings_dict()
     print("[PASS] 6/8 All 31 settings validation, atomic JSON persistence & reset_to_defaults() verified.")
 
@@ -507,7 +563,12 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         assert client.post("/api/manual", json={"x": 0.2, "y": 0.5, "max_pwm": 150}).status_code == 200
         assert client.post("/api/mode", json={"mode": "STOP"}).get_json()["mode"] == "STOP"
 
-        # 8. Clean logs clear
+        # 8. Validation & CSRF protection checks
+        assert client.post("/api/operators/scan", json={"name": "Test", "duration_s": "bad"}).status_code == 400
+        assert client.post("/api/operators/scan", json={"name": "Test", "duration_s": float("nan")}).status_code == 400
+        assert client.post("/api/mode", json={"mode": "MANUAL"}, headers={"Origin": "http://evil.example"}).status_code == 403
+
+        # 9. Clean logs clear
         assert client.post("/api/logs/clear").get_json()["ok"] is True
     finally:
         sup.pid.update_gains(**orig_settings)

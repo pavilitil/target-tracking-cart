@@ -3,7 +3,7 @@
 let activeTab = "control";
 let currentMode = "STOP";
 let manualStyle = "joystick";
-let manualMaxPwm = 255;
+let manualMaxPwm = 178;
 let videoPaused = false;
 let audioEnabled = false;
 let audioCtx = null;
@@ -13,6 +13,9 @@ let settingsHydrated = false;
 let lastAlertState = "";
 let lastOperatorListSig = "";
 let diagLogsText = "";
+let telemetryInFlight = false;
+let telemetryFailCount = 0;
+let wasScanActive = false;
 
 // Keyboard & Manual vector state
 const pressedKeys = new Set();
@@ -95,7 +98,16 @@ function applyVideoStreamState() {
   if (btn) btn.classList.toggle("active", !videoPaused);
 }
 
-document.addEventListener("visibilitychange", applyVideoStreamState);
+document.addEventListener("visibilitychange", () => {
+  applyVideoStreamState();
+  if (document.hidden) {
+    resetAllManualInputs();
+  } else {
+    pollTelemetry();
+  }
+});
+
+window.addEventListener("blur", resetAllManualInputs);
 
 // ---------------- API HELPERS ----------------
 async function apiPost(url, payload = {}) {
@@ -109,6 +121,7 @@ async function apiPost(url, payload = {}) {
 
 async function setMode(mode) {
   unlockAudioContext();
+  resetAllManualInputs(false);
   try {
     const data = await apiPost("/api/mode", { mode });
     if (data.ok) {
@@ -177,6 +190,19 @@ function sendManualStop() {
   }
 }
 
+function resetAllManualInputs(sendStop = true) {
+  const wasActive = pressedKeys.size > 0 || joyVector.active || dpadVector.active;
+  pressedKeys.clear();
+  joyVector = { x: 0, y: 0, active: false };
+  dpadVector = { x: 0, y: 0, active: false };
+  const knob = document.getElementById("joystick-knob");
+  if (knob) knob.style.transform = "translate(0px, 0px)";
+  document.querySelectorAll(".dpad-btn.pressed").forEach((b) => b.classList.remove("pressed"));
+  if (sendStop && wasActive) {
+    sendManualStop();
+  }
+}
+
 function initJoystick() {
   const zone = document.getElementById("joystick-zone");
   const knob = document.getElementById("joystick-knob");
@@ -229,29 +255,38 @@ function initJoystick() {
   zone.addEventListener("pointercancel", (e) => {
     if (activePtr === e.pointerId) resetKnob();
   });
+  zone.addEventListener("lostpointercapture", (e) => {
+    if (activePtr === e.pointerId) resetKnob();
+  });
 }
 
 function initDpad() {
   document.querySelectorAll(".dpad-btn").forEach((btn) => {
     const x = Number(btn.dataset.x || 0);
     const y = Number(btn.dataset.y || 0);
+    let activePtr = null;
     const start = (e) => {
       e.preventDefault();
       if (currentMode !== "MANUAL") return;
       unlockAudioContext();
+      activePtr = e.pointerId;
+      try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       btn.classList.add("pressed");
       dpadVector = { x, y, active: true };
       sendManualTick();
     };
-    const end = () => {
+    const end = (e) => {
+      if (activePtr === null) return;
+      if (e && typeof e.pointerId === "number" && e.pointerId !== activePtr) return;
+      activePtr = null;
       btn.classList.remove("pressed");
       dpadVector = { x: 0, y: 0, active: false };
       sendManualStop();
     };
     btn.addEventListener("pointerdown", start);
     btn.addEventListener("pointerup", end);
-    btn.addEventListener("pointerleave", end);
     btn.addEventListener("pointercancel", end);
+    btn.addEventListener("lostpointercapture", end);
   });
 }
 
@@ -406,6 +441,18 @@ async function startOperatorScan() {
   }
 }
 
+async function cancelOperatorScan() {
+  try {
+    const res = await apiPost("/api/operators/cancel", {});
+    if (res.ok && res.scan) {
+      renderScanStatus(res.scan);
+      showSettingsToast("Сканування скасовано.");
+    }
+  } catch (err) {
+    console.error("Cancel scan error:", err);
+  }
+}
+
 async function deleteOperator(opId) {
   try {
     const res = await fetch(`/api/operators/${encodeURIComponent(opId)}`, { method: "DELETE" });
@@ -419,6 +466,10 @@ async function deleteOperator(opId) {
   }
 }
 
+function isSafeThumbDataUrl(src) {
+  return typeof src === "string" && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(src);
+}
+
 function renderOperatorsList(ops) {
   const sig = JSON.stringify(ops.map((o) => [o.id, o.name, o.views_count]));
   if (sig === lastOperatorListSig) return;
@@ -426,27 +477,47 @@ function renderOperatorsList(ops) {
 
   const container = document.getElementById("operators-list");
   if (!container) return;
+  container.replaceChildren();
   if (!ops.length) {
-    container.innerHTML = `<div class="empty-note">Поки немає сканованих людей — введіть ім'я та натисніть «Сканувати».</div>`;
+    const note = document.createElement("div");
+    note.className = "empty-note";
+    note.textContent = "Поки немає сканованих людей — введіть ім'я та натисніть «Сканувати».";
+    container.appendChild(note);
     return;
   }
-  container.innerHTML = ops
-    .map((op) => {
-      const thumbs = (op.thumbnails || [])
-        .map((src) => `<img src="${src}" alt="">`)
-        .join("");
-      return `
-        <div class="op-item-card">
-          <div class="op-thumbs">${thumbs}</div>
-          <div class="op-item-meta">
-            <span class="op-item-name">${escapeHtml(op.name)}</span>
-            <span class="op-item-sub">${op.views_count} ракурсів · ${escapeHtml(op.created_at || "")}</span>
-          </div>
-          <button type="button" class="btn-ghost-sm" onclick="deleteOperator('${escapeHtml(op.id)}')">Видалити</button>
-        </div>
-      `;
-    })
-    .join("");
+  ops.forEach((op) => {
+    const card = document.createElement("div");
+    card.className = "op-item-card";
+
+    const thumbsWrap = document.createElement("div");
+    thumbsWrap.className = "op-thumbs";
+    (op.thumbnails || []).forEach((src) => {
+      if (!isSafeThumbDataUrl(src)) return;
+      const img = document.createElement("img");
+      img.src = src;
+      img.alt = "";
+      thumbsWrap.appendChild(img);
+    });
+
+    const meta = document.createElement("div");
+    meta.className = "op-item-meta";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "op-item-name";
+    nameSpan.textContent = op.name || "Оператор";
+    const subSpan = document.createElement("span");
+    subSpan.className = "op-item-sub";
+    subSpan.textContent = `${op.views_count || 0} ракурсів · ${op.created_at || ""}`;
+    meta.append(nameSpan, subSpan);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn-ghost-sm";
+    delBtn.textContent = "Видалити";
+    delBtn.addEventListener("click", () => deleteOperator(String(op.id || "")));
+
+    card.append(thumbsWrap, meta, delBtn);
+    container.appendChild(card);
+  });
 }
 
 function renderScanStatus(scan) {
@@ -458,6 +529,7 @@ function renderScanStatus(scan) {
   if (!scan) return;
 
   if (scan.active) {
+    wasScanActive = true;
     if (wrap) wrap.classList.remove("hidden");
     if (fill) fill.style.width = `${Math.round((scan.progress || 0) * 100)}%`;
     const msg = `Сканування «${scan.name}»: ${scan.remaining_s} с · ракурсів ${scan.views_captured}/${scan.max_views}`;
@@ -468,6 +540,11 @@ function renderScanStatus(scan) {
     }
     if (btn) btn.disabled = true;
   } else {
+    if (wasScanActive) {
+      wasScanActive = false;
+      if (scan.message) showSettingsToast(scan.message);
+      fetchOperators();
+    }
     if (wrap) wrap.classList.add("hidden");
     if (banner) banner.classList.add("hidden");
     if (btn) btn.disabled = false;
@@ -571,10 +648,30 @@ async function fetchDiagnostics() {
 
 function copyDiagLog() {
   if (!diagLogsText) return;
-  navigator.clipboard.writeText(diagLogsText).then(
-    () => showSettingsToast("Лог скопійовано у буфер обміну."),
-    () => {}
-  );
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(diagLogsText).then(
+      () => showSettingsToast("Лог скопійовано у буфер обміну."),
+      () => fallbackCopyText(diagLogsText)
+    );
+  } else {
+    fallbackCopyText(diagLogsText);
+  }
+}
+
+function fallbackCopyText(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    if (document.execCommand("copy")) {
+      showSettingsToast("Лог скопійовано у буфер обміну.");
+    }
+  } catch (_) {}
+  document.body.removeChild(ta);
 }
 
 async function clearDiagLog() {
@@ -640,9 +737,13 @@ function formatHeaderSubtitle(data) {
 }
 
 async function pollTelemetry() {
+  if (document.hidden || telemetryInFlight) return;
+  telemetryInFlight = true;
   try {
     const res = await fetch("/api/telemetry");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
+    telemetryFailCount = 0;
 
     currentMode = d.mode || "STOP";
     renderModeUI(currentMode);
@@ -749,10 +850,13 @@ async function pollTelemetry() {
       opSub.textContent = formatHeaderSubtitle(d);
       opDist.textContent = "-- м";
     }
-    if (v.operator_thumb) {
+    if (v.operator_thumb && isSafeThumbDataUrl(v.operator_thumb)) {
       if (!opAvatar.dataset.thumb || opAvatar.dataset.thumb !== v.operator_thumb) {
         opAvatar.dataset.thumb = v.operator_thumb;
-        opAvatar.innerHTML = `<img src="${v.operator_thumb}" alt="">`;
+        const img = document.createElement("img");
+        img.src = v.operator_thumb;
+        img.alt = "";
+        opAvatar.replaceChildren(img);
       }
     } else if (opAvatar.dataset.thumb) {
       opAvatar.dataset.thumb = "";
@@ -797,7 +901,23 @@ async function pollTelemetry() {
       playBeep(440, 0.18);
     }
     lastAlertState = criticalKey;
-  } catch (_) {}
+  } catch (_) {
+    telemetryFailCount += 1;
+    if (telemetryFailCount >= 3) {
+      resetAllManualInputs(false);
+      const espBadge = document.getElementById("badge-esp");
+      const hDot = document.getElementById("header-dot");
+      const sub = document.getElementById("header-subtitle");
+      if (espBadge) {
+        espBadge.textContent = "OFFLINE";
+        espBadge.className = "pill-badge err";
+      }
+      if (hDot) hDot.className = "status-dot err";
+      if (sub) sub.textContent = "Немає зв'язку з Raspberry Pi";
+    }
+  } finally {
+    telemetryInFlight = false;
+  }
 }
 
 function escapeHtml(str) {
@@ -805,7 +925,8 @@ function escapeHtml(str) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 // ---------------- INIT ----------------

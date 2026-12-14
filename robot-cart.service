@@ -13,6 +13,7 @@ Environment=GOMP_SPINCOUNT=0
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
 ExecStart=/home/pi/target-tracking-cart/run.sh
+TimeoutStopSec=10
 Restart=on-failure
 RestartSec=3
 
