@@ -50,8 +50,8 @@ constexpr uint8_t PIN_R_EN   = 13;  // Enable -> ENA + ENB (remove stock jumpers
 //   3 = Right (D4 · HC-SR04, 5V + 1k/2k divider on ECHO -> 3.3V)
 constexpr uint8_t NUM_SENSORS = 4;
 
-constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 17, 18, 19};
-constexpr uint8_t ECHO_PINS[NUM_SENSORS] = {34, 35, 36, 39}; // Input-only GPIOs
+constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 19, 17, 18};
+constexpr uint8_t ECHO_PINS[NUM_SENSORS] = {34, 39, 35, 36}; // Input-only GPIOs
 
 // ============================================================================
 // 2. CONTROL, PWM & SAFETY CONSTANTS
