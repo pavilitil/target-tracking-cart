@@ -71,9 +71,9 @@ constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/wat
 // Hardware motor polarity inversion (applied AFTER front/rear obstacle interlock!).
 // Matches current 4WD L298N chassis wiring so UART <CMD,+L,+R> ALWAYS means physical forward
 // and <CMD,-L,-R> ALWAYS means physical reverse (keeping D1 front / D2 rear interlocks aligned).
-// Keep invert_left_motor / invert_right_motor OFF on RPi to avoid double inversion!
-constexpr bool INVERT_LEFT_MOTOR  = true;
-constexpr bool INVERT_RIGHT_MOTOR = true;
+// Keep invert_left_motor / invert_right_motor OFF on RPi to avoid breaking ESP32 interlock polarity!
+constexpr bool INVERT_LEFT_MOTOR  = false;
+constexpr bool INVERT_RIGHT_MOTOR = false;
 
 // Safety & Timing Thresholds
 constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward (D1 <= 35) & reverse (D2 <= 35)
