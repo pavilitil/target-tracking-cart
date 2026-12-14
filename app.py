@@ -8,9 +8,12 @@ import atexit
 from collections import deque
 import logging
 import math
+import signal
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import cv2
 from flask import Flask, Response, jsonify, render_template, request
 
@@ -64,6 +67,21 @@ logging.getLogger().addHandler(ring_log_handler)
 app = Flask(__name__)
 
 
+@app.before_request
+def _csrf_same_origin_guard():
+    """Blocks cross-site browser POST/DELETE requests while permitting same-origin UI and local CLI tools."""
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("Origin")
+        if origin:
+            if urlparse(origin).netloc != request.host:
+                return jsonify({"ok": False, "error": "Cross-origin request blocked"}), 403
+        else:
+            referer = request.headers.get("Referer")
+            if referer and urlparse(referer).netloc != request.host:
+                return jsonify({"ok": False, "error": "Cross-origin request blocked"}), 403
+    return None
+
+
 class RobotCartSupervisor:
     """
     Coordinates the 30 FPS Vision + AI Tracking loop, 360° Re-ID Operator Scanner,
@@ -92,7 +110,7 @@ class RobotCartSupervisor:
         self._manual_left_pwm: int = 0
         self._manual_right_pwm: int = 0
         self._manual_last_cmd_time: float = 0.0
-        self._manual_max_pwm: int = 190
+        self._manual_max_pwm: int = 178
         self._manual_front_blocked: bool = False
         self._manual_front_block_until: float = 0.0
         self._manual_rear_blocked: bool = False
@@ -115,6 +133,7 @@ class RobotCartSupervisor:
         self._stream_clients: int = 0
 
         self._running = False
+        self._stopped = False
         self._thread: Optional[threading.Thread] = None
         self._last_logged_esp_state: str = ""
         self._last_logged_uv: bool = False
@@ -131,6 +150,7 @@ class RobotCartSupervisor:
     def start(self) -> None:
         if self._running:
             return
+        self._stopped = False
         self.uart.start()
         self._running = True
         self._thread = threading.Thread(
@@ -140,7 +160,11 @@ class RobotCartSupervisor:
         logger.info("RobotCartSupervisor started (Mode=%s)", self.mode)
 
     def stop(self) -> None:
-        self._running = False
+        with self._lock:
+            if self._stopped and not self._running:
+                return
+            self._stopped = True
+            self._running = False
         self.uart.send_immediate_stop()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
@@ -284,8 +308,8 @@ class RobotCartSupervisor:
     def get_full_telemetry(self) -> Dict[str, object]:
         uart_data = self.uart.get_telemetry()
         cpu_temp_c, thermal_state, target_ai_fps = self.tracker.get_thermal_status()
-        settings_snapshot = self.cfg.settings_dict()
         with self._lock:
+            settings_snapshot = self.cfg.settings_dict()
             det = self._latest_det
             return {
                 "mode": self.mode,
@@ -447,144 +471,137 @@ class RobotCartSupervisor:
             d1_front, d2_rear, _, _ = sensors_cm
             bypass = self.uart.is_sensor_bypass()
 
+            urgent_stop_now = False
             with self._lock:
                 current_mode = self.mode
-
-            urgent_stop_now = False
-            if current_mode == "AUTO":
-                if not self.uart._simulation_mode and self.camera.source_type == "DEMO_SIMULATOR":
-                    l_pwm = 0
-                    r_pwm = 0
-                    self.pid.status_reason = "CAMERA_FAULT_LOCKOUT"
-                    metrics: Dict[str, Any] = {
-                        "error_x": 0.0,
-                        "error_h": 0.0,
-                        "linear_pwm": 0.0,
-                        "angular_pwm": 0.0,
-                    }
-                else:
-                    l_pwm, r_pwm, metrics = self.pid.compute_auto_command(
-                        detected=det.detected,
-                        cx=det.cx,
-                        cy=det.cy,
-                        box_height=det.box_height,
-                        sensors_cm=sensors_cm,
-                        vx=det.vx,
-                        v_box_height=det.v_box_height,
-                        posture_state=det.posture_state,
-                        sensor_bypass=bypass,
-                    )
-                    if metrics.get("distance_source") == "FUSED_US" and det.detected:
-                        det.distance_source = "FUSED_US"
-                        det.distance_m = float(metrics.get("fused_distance_m", det.distance_m))
-            elif current_mode == "MANUAL":
-                with self._lock:
+                if current_mode == "AUTO":
+                    if not self.uart.is_simulation_mode() and self.camera.source_type == "DEMO_SIMULATOR":
+                        l_pwm = 0
+                        r_pwm = 0
+                        self.pid.status_reason = "CAMERA_FAULT_LOCKOUT"
+                        metrics: Dict[str, Any] = {
+                            "error_x": 0.0,
+                            "error_h": 0.0,
+                            "linear_pwm": 0.0,
+                            "angular_pwm": 0.0,
+                        }
+                    else:
+                        l_pwm, r_pwm, metrics = self.pid.compute_auto_command(
+                            detected=det.detected,
+                            cx=det.cx,
+                            cy=det.cy,
+                            box_height=det.box_height,
+                            sensors_cm=sensors_cm,
+                            vx=det.vx,
+                            v_box_height=det.v_box_height,
+                            posture_state=det.posture_state,
+                            sensor_bypass=bypass,
+                        )
+                        if metrics.get("distance_source") == "FUSED_US" and det.detected:
+                            det.distance_source = "FUSED_US"
+                            det.distance_m = float(metrics.get("fused_distance_m", det.distance_m))
+                elif current_mode == "MANUAL":
                     if loop_start - self._manual_last_cmd_time > 0.60:
                         self._manual_left_pwm = 0
                         self._manual_right_pwm = 0
                     l_pwm = self._manual_left_pwm
                     r_pwm = self._manual_right_pwm
 
-                # 360° Front (D1) & Rear (D2) protection in MANUAL mode:
-                #   - Hard stop <= obstacle_stop_cm with 8 cm release hysteresis + 0.35 s anti-bounce latch
-                #     (prevents pulsing into soft-clothed legs when ultrasound jitters 32 <-> 38 cm)
-                #   - Proportional slowdown between obstacle_stop_cm and obstacle_slow_cm (35..75 cm)
-                #     so the cart never slams into an obstacle from 100% speed
-                blocked_reason = ""
-                slow_reason = ""
-                if not bypass:
-                    stop_cm = int(self.cfg.obstacle_stop_cm)
-                    slow_cm = max(stop_cm + 5, int(self.cfg.obstacle_slow_cm))
-                    release_cm = stop_cm + 8
+                    # 360° Front (D1) & Rear (D2) protection in MANUAL mode:
+                    #   - Hard stop <= obstacle_stop_cm with 8 cm release hysteresis + 0.35 s anti-bounce latch
+                    #     (prevents pulsing into soft-clothed legs when ultrasound jitters 32 <-> 38 cm)
+                    #   - Proportional slowdown between obstacle_stop_cm and obstacle_slow_cm (35..75 cm)
+                    #     so the cart never slams into an obstacle from 100% speed
+                    blocked_reason = ""
+                    slow_reason = ""
+                    if not bypass:
+                        stop_cm = int(self.cfg.obstacle_stop_cm)
+                        slow_cm = max(stop_cm + 5, int(self.cfg.obstacle_slow_cm))
+                        release_cm = stop_cm + 8
 
-                    if d1_front <= stop_cm:
-                        self._manual_front_blocked = True
-                        self._manual_front_block_until = loop_start + 0.35
-                    elif (
-                        self._manual_front_blocked
-                        and d1_front >= release_cm
-                        and loop_start >= self._manual_front_block_until
-                    ):
+                        if d1_front <= stop_cm:
+                            self._manual_front_blocked = True
+                            self._manual_front_block_until = loop_start + 0.35
+                        elif (
+                            self._manual_front_blocked
+                            and d1_front >= release_cm
+                            and loop_start >= self._manual_front_block_until
+                        ):
+                            self._manual_front_blocked = False
+
+                        if d2_rear <= stop_cm:
+                            self._manual_rear_blocked = True
+                            self._manual_rear_block_until = loop_start + 0.35
+                        elif (
+                            self._manual_rear_blocked
+                            and d2_rear >= release_cm
+                            and loop_start >= self._manual_rear_block_until
+                        ):
+                            self._manual_rear_blocked = False
+
+                        # Front hard clamp (always permits backing away with negative PWM)
+                        if self._manual_front_blocked and (l_pwm > 0 or r_pwm > 0):
+                            l_pwm = min(0, l_pwm)
+                            r_pwm = min(0, r_pwm)
+                            blocked_reason = f"MANUAL_BLOCKED_FRONT ({d1_front}cm)"
+                        elif (
+                            d1_front < slow_cm
+                            and ((l_pwm > 0 and r_pwm >= 0) or (r_pwm > 0 and l_pwm >= 0))
+                        ):
+                            frac = max(0.0, (d1_front - stop_cm) / float(slow_cm - stop_cm))
+                            scale = max(0.25, min(1.0, frac))
+                            l_pwm = int(round(l_pwm * scale))
+                            r_pwm = int(round(r_pwm * scale))
+                            if 0 < l_pwm < self.cfg.min_effective_pwm:
+                                l_pwm = 0
+                            if 0 < r_pwm < self.cfg.min_effective_pwm:
+                                r_pwm = 0
+                            slow_reason = f"MANUAL_SLOW_FRONT ({d1_front}cm)"
+
+                        # Rear hard clamp (always permits pulling forward with positive PWM)
+                        if self._manual_rear_blocked and (l_pwm < 0 or r_pwm < 0):
+                            l_pwm = max(0, l_pwm)
+                            r_pwm = max(0, r_pwm)
+                            blocked_reason = f"MANUAL_BLOCKED_REAR ({d2_rear}cm)"
+                        elif (
+                            d2_rear < slow_cm
+                            and ((l_pwm < 0 and r_pwm <= 0) or (r_pwm < 0 and l_pwm <= 0))
+                        ):
+                            frac = max(0.0, (d2_rear - stop_cm) / float(slow_cm - stop_cm))
+                            scale = max(0.25, min(1.0, frac))
+                            l_pwm = int(round(l_pwm * scale))
+                            r_pwm = int(round(r_pwm * scale))
+                            if -self.cfg.min_effective_pwm < l_pwm < 0:
+                                l_pwm = 0
+                            if -self.cfg.min_effective_pwm < r_pwm < 0:
+                                r_pwm = 0
+                            if not slow_reason:
+                                slow_reason = f"MANUAL_SLOW_REAR ({d2_rear}cm)"
+                    else:
                         self._manual_front_blocked = False
-
-                    if d2_rear <= stop_cm:
-                        self._manual_rear_blocked = True
-                        self._manual_rear_block_until = loop_start + 0.35
-                    elif (
-                        self._manual_rear_blocked
-                        and d2_rear >= release_cm
-                        and loop_start >= self._manual_rear_block_until
-                    ):
                         self._manual_rear_blocked = False
 
-                    # Front hard clamp (always permits backing away with negative PWM)
-                    if self._manual_front_blocked and (l_pwm > 0 or r_pwm > 0):
-                        l_pwm = min(0, l_pwm)
-                        r_pwm = min(0, r_pwm)
-                        blocked_reason = f"MANUAL_BLOCKED_FRONT ({d1_front}cm)"
-                    elif (
-                        d1_front < slow_cm
-                        and ((l_pwm > 0 and r_pwm >= 0) or (r_pwm > 0 and l_pwm >= 0))
-                    ):
-                        frac = max(0.0, (d1_front - stop_cm) / float(slow_cm - stop_cm))
-                        scale = max(0.25, min(1.0, frac))
-                        l_pwm = int(round(l_pwm * scale))
-                        r_pwm = int(round(r_pwm * scale))
-                        if 0 < l_pwm < self.cfg.min_effective_pwm:
-                            l_pwm = 0
-                        if 0 < r_pwm < self.cfg.min_effective_pwm:
-                            r_pwm = 0
-                        slow_reason = f"MANUAL_SLOW_FRONT ({d1_front}cm)"
+                    is_blocked_now = bool(blocked_reason)
+                    if is_blocked_now and not self._prev_manual_blocked and l_pwm == 0 and r_pwm == 0:
+                        urgent_stop_now = True
+                    self._prev_manual_blocked = is_blocked_now
 
-                    # Rear hard clamp (always permits pulling forward with positive PWM)
-                    if self._manual_rear_blocked and (l_pwm < 0 or r_pwm < 0):
-                        l_pwm = max(0, l_pwm)
-                        r_pwm = max(0, r_pwm)
-                        blocked_reason = f"MANUAL_BLOCKED_REAR ({d2_rear}cm)"
-                    elif (
-                        d2_rear < slow_cm
-                        and ((l_pwm < 0 and r_pwm <= 0) or (r_pwm < 0 and l_pwm <= 0))
-                    ):
-                        frac = max(0.0, (d2_rear - stop_cm) / float(slow_cm - stop_cm))
-                        scale = max(0.25, min(1.0, frac))
-                        l_pwm = int(round(l_pwm * scale))
-                        r_pwm = int(round(r_pwm * scale))
-                        if -self.cfg.min_effective_pwm < l_pwm < 0:
-                            l_pwm = 0
-                        if -self.cfg.min_effective_pwm < r_pwm < 0:
-                            r_pwm = 0
-                        if not slow_reason:
-                            slow_reason = f"MANUAL_SLOW_REAR ({d2_rear}cm)"
+                    if blocked_reason:
+                        self.pid.status_reason = blocked_reason
+                    elif slow_reason:
+                        self.pid.status_reason = slow_reason
+                    elif l_pwm == 0 and r_pwm == 0:
+                        self.pid.status_reason = "MANUAL_IDLE"
+                    else:
+                        self.pid.status_reason = "MANUAL_BYPASS_DRIVING" if bypass else "MANUAL_DRIVING"
+                    metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
                 else:
-                    self._manual_front_blocked = False
-                    self._manual_rear_blocked = False
-
-                is_blocked_now = bool(blocked_reason)
-                if is_blocked_now and not self._prev_manual_blocked and l_pwm == 0 and r_pwm == 0:
-                    urgent_stop_now = True
-                self._prev_manual_blocked = is_blocked_now
-
-                if blocked_reason:
-                    self.pid.status_reason = blocked_reason
-                elif slow_reason:
-                    self.pid.status_reason = slow_reason
-                elif l_pwm == 0 and r_pwm == 0:
-                    self.pid.status_reason = "MANUAL_IDLE"
-                else:
-                    self.pid.status_reason = "MANUAL_BYPASS_DRIVING" if bypass else "MANUAL_DRIVING"
-                metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
-            else:
-                self._prev_manual_blocked = False
-                l_pwm = 0
-                r_pwm = 0
-                self.pid.status_reason = "EMERGENCY_OR_USER_STOP"
-                metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
-
-            with self._frame_cond:
-                if self.mode == "STOP":
+                    self._prev_manual_blocked = False
                     l_pwm = 0
                     r_pwm = 0
                     self.pid.status_reason = "EMERGENCY_OR_USER_STOP"
+                    metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
+
                 self._latest_det = det
                 self._left_pwm = l_pwm
                 self._right_pwm = r_pwm
@@ -594,8 +611,9 @@ class RobotCartSupervisor:
                 self._latest_sensors_cm = sensors_cm
                 self._frame_seq += 1
                 self._frame_cond.notify_all()
+                out_l, out_r = self._apply_motor_calibration(l_pwm, r_pwm)
+                cam_fault_now = self.pid.status_reason == "CAMERA_FAULT_LOCKOUT"
 
-            out_l, out_r = self._apply_motor_calibration(l_pwm, r_pwm)
             if urgent_stop_now:
                 self.uart.send_immediate_stop()
             else:
@@ -618,7 +636,6 @@ class RobotCartSupervisor:
                     logger.info("RPi4 5V power recovered (undervoltage cleared).")
                 self._last_logged_uv = uv_now
 
-            cam_fault_now = self.pid.status_reason == "CAMERA_FAULT_LOCKOUT"
             if cam_fault_now != self._last_logged_cam_fault:
                 if cam_fault_now:
                     logger.error("CAMERA_FAULT_LOCKOUT: AUTO blocked because real camera is unavailable.")
@@ -663,9 +680,6 @@ def pwa_manifest():
 
 
 def _mjpeg_generator():
-    with supervisor._lock:
-        supervisor._stream_clients += 1
-        supervisor.tracker.set_stream_active(True)
     last_seq = -1
     last_send = 0.0
     try:
@@ -696,10 +710,13 @@ def video_feed():
     with supervisor._lock:
         if supervisor._stream_clients >= 4:
             return Response("Too many active MJPEG stream clients (max 4)", status=503)
-    return Response(
+        supervisor._stream_clients += 1
+        supervisor.tracker.set_stream_active(True)
+    resp = Response(
         _mjpeg_generator(),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
+    return resp
 
 
 @app.route("/api/telemetry", methods=["GET"])
@@ -850,7 +867,12 @@ def api_operators_list():
 def api_operators_scan():
     data = request.get_json(silent=True) or {}
     name = str(data.get("name", "")).strip()
-    duration_s = float(data.get("duration_s", 4.5))
+    try:
+        duration_s = float(data.get("duration_s", 4.5))
+        if not math.isfinite(duration_s):
+            raise ValueError("non-finite duration_s")
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Некоректна тривалість сканування"}), 400
     calibrate_125m = bool(data.get("calibrate_125m", False))
     res = supervisor.tracker.start_operator_scan(
         name=name, duration_s=duration_s, calibrate_125m=calibrate_125m
@@ -929,7 +951,15 @@ def api_demo():
     return jsonify({"ok": True})
 
 
+def _handle_shutdown_signal(signum: int, _frame: Any) -> None:
+    logger.info("Received signal %d — stopping RobotCartSupervisor cleanly...", signum)
+    supervisor.stop()
+    sys.exit(0)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
     supervisor.start()
     atexit.register(supervisor.stop)
     app.run(

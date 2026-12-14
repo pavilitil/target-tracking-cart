@@ -528,8 +528,18 @@ class CameraStream:
                     return self._apply_camera_flip(frame), None
             except Exception as exc:
                 logger.warning("Picamera2 read error (%s) — falling back to Demo mode", exc)
+                cam = self._picam2
                 self._picam2 = None
                 self.source_type = "DEMO_SIMULATOR"
+                if cam is not None:
+                    try:
+                        cam.stop()
+                    except Exception:
+                        pass
+                    try:
+                        cam.close()
+                    except Exception:
+                        pass
 
         if self._cap is not None:
             ok, frame = self._cap.read()
@@ -636,13 +646,21 @@ class CameraStream:
 
     def release(self) -> None:
         if self._picam2 is not None:
+            cam = self._picam2
+            self._picam2 = None
             try:
-                self._picam2.stop()
+                cam.stop()
+            except Exception:
+                pass
+            try:
+                cam.close()
             except Exception:
                 pass
         if self._cap is not None:
+            cap = self._cap
+            self._cap = None
             try:
-                self._cap.release()
+                cap.release()
             except Exception:
                 pass
 
@@ -728,6 +746,7 @@ class PersonTracker:
         # Background daemon inference thread with 1-slot latest-frame buffer
         self._lock = threading.Lock()
         self._frame_event = threading.Event()
+        self._wake_event = threading.Event()
         self._result_event = threading.Event()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_demo_bbox: Optional[Tuple[int, int, int, int]] = None
@@ -814,6 +833,7 @@ class PersonTracker:
     def stop(self) -> None:
         self._running = False
         self._frame_event.set()
+        self._wake_event.set()
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=1.0)
 
@@ -831,10 +851,14 @@ class PersonTracker:
     def set_operating_mode(self, mode: str) -> None:
         with self._lock:
             self._operating_mode = mode
+        self._wake_event.set()
+        self._frame_event.set()
 
     def set_stream_active(self, active: bool) -> None:
         with self._lock:
             self._stream_active = bool(active)
+        self._wake_event.set()
+        self._frame_event.set()
 
     @staticmethod
     def _extract_torso_hist(frame: np.ndarray, bbox: Tuple[int, int, int, int]) -> Optional[np.ndarray]:
@@ -888,6 +912,7 @@ class PersonTracker:
             self._scan_thumbs = []
             self._scan_box_heights = []
             self._scan_message = f"Сканування {clean_name} — повільно оберніться на 360°"
+        self._wake_event.set()
         self._frame_event.set()
         logger.info("Started 360° operator scan for '%s' (%.1fs, calib=%s)", clean_name, duration_s, calibrate_125m)
         return {"ok": True, "scan": self.get_scan_status()}
@@ -983,39 +1008,47 @@ class PersonTracker:
     def get_thermal_status(self) -> Tuple[float, str, float]:
         """Returns (cpu_temp_c, thermal_state, target_ai_fps)."""
         now = time.monotonic()
-        if now - self._last_temp_check >= 1.5:
-            self._last_temp_check = now
-            self.cpu_temp_c = read_cpu_temperature_c()
-            mask = read_throttled_bitmask()
-            self.throttled_hex = hex(mask)
-            self.undervoltage_now = bool(mask & 0x1)
-        temp = self.cpu_temp_c
+        need_poll = False
         with self._lock:
+            if now - self._last_temp_check >= 1.5:
+                self._last_temp_check = now
+                need_poll = True
+        if need_poll:
+            temp_now = read_cpu_temperature_c()
+            mask = read_throttled_bitmask()
+            with self._lock:
+                self.cpu_temp_c = temp_now
+                self.throttled_hex = hex(mask)
+                self.undervoltage_now = bool(mask & 0x1)
+
+        with self._lock:
+            temp = self.cpu_temp_c
             mode = self._operating_mode
             stream_active = self._stream_active
             scan_active = self._scan_active
 
-        warn_c = getattr(self.cfg, "thermal_warn_c", 70.0)
-        prot_c = getattr(self.cfg, "thermal_protect_c", 78.0)
-        if scan_active:
-            self.thermal_state = "SCAN_ACTIVE"
-            ai_fps = 10.0
-        elif mode == "STOP" and not stream_active:
-            self.thermal_state = "SLEEP_IDLE"
-            ai_fps = 0.0
-        elif mode != "AUTO":
-            self.thermal_state = "ECO_IDLE"
-            ai_fps = getattr(self.cfg, "ai_max_fps_idle", 0.8)
-        elif temp >= prot_c:
-            self.thermal_state = "THERMAL_PROTECT"
-            ai_fps = getattr(self.cfg, "ai_max_fps_protect", 3.5)
-        elif temp >= warn_c:
-            self.thermal_state = "THERMAL_ECO"
-            ai_fps = getattr(self.cfg, "ai_max_fps_eco", 6.0)
-        else:
-            self.thermal_state = "NORMAL"
-            ai_fps = getattr(self.cfg, "ai_max_fps_normal", 12.0)
-        return temp, self.thermal_state, float(ai_fps)
+            warn_c = getattr(self.cfg, "thermal_warn_c", 70.0)
+            prot_c = getattr(self.cfg, "thermal_protect_c", 78.0)
+            if scan_active:
+                state = "SCAN_ACTIVE"
+                ai_fps = 10.0
+            elif mode == "STOP" and not stream_active:
+                state = "SLEEP_IDLE"
+                ai_fps = 0.0
+            elif mode != "AUTO":
+                state = "ECO_IDLE"
+                ai_fps = getattr(self.cfg, "ai_max_fps_idle", 0.8)
+            elif temp >= prot_c:
+                state = "THERMAL_PROTECT"
+                ai_fps = getattr(self.cfg, "ai_max_fps_protect", 3.5)
+            elif temp >= warn_c:
+                state = "THERMAL_ECO"
+                ai_fps = getattr(self.cfg, "ai_max_fps_eco", 6.0)
+            else:
+                state = "NORMAL"
+                ai_fps = getattr(self.cfg, "ai_max_fps_normal", 12.0)
+            self.thermal_state = state
+        return temp, state, float(ai_fps)
 
     def _run_raw_inference(
         self,
@@ -1077,7 +1110,8 @@ class PersonTracker:
                             matched_op = op_info
                             if target_pair is None:
                                 sim = op_sim
-                                score = score * 0.45 + op_sim * 0.65
+                                # Additive preference bonus so a registered operator reliably beats bystanders
+                                score = score + 0.35 + op_sim * 0.45
                         elif whitelist_enforced:
                             return None
                 elif target_pair is not None or whitelist_enforced:
@@ -1250,7 +1284,8 @@ class PersonTracker:
                     with self._lock:
                         self._completed_seq = seq
                         self._result_event.set()
-                    time.sleep(0.15)
+                    self._wake_event.clear()
+                    self._wake_event.wait(timeout=0.15)
                     continue
 
             last_seq = seq
@@ -1276,14 +1311,15 @@ class PersonTracker:
                 best_op=best_op,
             )
 
-            # Dynamic Thermal Guard & Eco Pacing on real camera frames
+            # Dynamic Thermal Guard & Eco Pacing on real camera frames (interruptible on mode/scan/stop)
             if demo_bbox is None and self._yolo_model is not None:
                 _, _, target_ai_fps = self.get_thermal_status()
                 if target_ai_fps > 0.0:
                     min_period = 1.0 / max(0.4, target_ai_fps)
                     elapsed_infer = time.monotonic() - t_infer_start
                     if elapsed_infer < min_period:
-                        time.sleep(min_period - elapsed_infer)
+                        self._wake_event.clear()
+                        self._wake_event.wait(timeout=min_period - elapsed_infer)
 
     def _build_current_result(self, w: int, h: int, now: float) -> DetectionResult:
         with self._lock:

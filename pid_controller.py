@@ -159,6 +159,7 @@ class DualPIDCartController:
 
         # Corridor navigation state (PASS_CORNER -> SEARCH_PIVOT 180°)
         self._last_exit_dir: int = 0          # -1 (left), +1 (right), 0 (none)
+        self._center_stable_since: Optional[float] = None
         self._nav_state: str = "NONE"         # "NONE" | "PASS_CORNER" | "SEARCH_PIVOT" | "DONE"
         self._nav_phase_start: float = 0.0
 
@@ -173,6 +174,7 @@ class DualPIDCartController:
         self._hold_angular = 0.0
         self._in_hold_band = False
         self._last_exit_dir = 0
+        self._center_stable_since = None
         self._nav_state = "NONE"
         self._nav_phase_start = 0.0
         self.status_reason = "STOPPED"
@@ -248,11 +250,22 @@ class DualPIDCartController:
             vx_val = float(vx) if vx is not None else 0.0
             if cx <= 190 or vx_val <= -70.0:
                 self._last_exit_dir = -1
+                self._center_stable_since = None
             elif cx >= (self.cfg.frame_width - 190) or vx_val >= 70.0:
                 self._last_exit_dir = 1
+                self._center_stable_since = None
             elif box_height >= int(self.cfg.target_box_height_px * 0.85) and abs(offset_x) >= 30:
                 # Close operator walking past the cart -> remember which side they passed on
                 self._last_exit_dir = -1 if offset_x < 0 else 1
+                self._center_stable_since = None
+            elif abs(offset_x) <= 95 and abs(vx_val) < 40.0:
+                # Target stably back in center -> clear stale exit direction after 1.0 s
+                if self._center_stable_since is None:
+                    self._center_stable_since = now
+                elif (now - self._center_stable_since) >= 1.0:
+                    self._last_exit_dir = 0
+            else:
+                self._center_stable_since = None
 
             # 1. Angular Error (Steering)
             error_x = float(offset_x)
@@ -260,20 +273,24 @@ class DualPIDCartController:
             raw_angular = self.steering_pid.update(error_x, now, error_rate=error_x_rate)
 
             # 2. Sensor Fusion (Camera + Front US-025A D1 -> FUSED_US)
+            # Guard: never allow a far wall behind the person (between legs) to pull a close
+            # camera distance outward and drive the cart forward into the operator.
             eff_box_height = float(box_height)
             cam_dist_m = self.cfg.distance_calib_k / max(30.0, eff_box_height)
+            fused_dist_m = round(cam_dist_m, 2)
             if (
                 not sensor_bypass
                 and abs(offset_x) <= 135
                 and self.cfg.obstacle_stop_cm <= d1_front <= 240
             ):
                 us_dist_m = d1_front / 100.0
-                if abs(us_dist_m - cam_dist_m) <= 0.90 or us_dist_m <= 1.80:
+                if (
+                    us_dist_m <= (cam_dist_m + 0.25)
+                    and (abs(us_dist_m - cam_dist_m) <= 0.90 or us_dist_m <= 1.80)
+                ):
                     fused_dist_m = round(0.40 * cam_dist_m + 0.60 * us_dist_m, 2)
                     eff_box_height = self.cfg.distance_calib_k / max(0.35, fused_dist_m)
                     distance_source = "FUSED_US"
-            else:
-                fused_dist_m = round(cam_dist_m, 2)
 
             # 3. Linear Error (Hold Band with Hysteresis + Posture Guard + TTC Brake)
             error_h_rate = -float(v_box_height) if v_box_height is not None else None
@@ -373,7 +390,11 @@ class DualPIDCartController:
 
                 if self._nav_state == "SEARCH_PIVOT":
                     pivot_elapsed = now - self._nav_phase_start
-                    if pivot_elapsed >= self.cfg.search_pivot_max_s:
+                    if (not sensor_bypass) and min(d3_left, d4_right) < 20:
+                        raw_linear = 0.0
+                        raw_angular = 0.0
+                        self.status_reason = f"SEARCH_PIVOT_BLOCKED_SIDE ({min(d3_left, d4_right)}cm)"
+                    elif pivot_elapsed >= self.cfg.search_pivot_max_s:
                         self._nav_state = "DONE"
                         self._last_exit_dir = 0
                         raw_linear = 0.0

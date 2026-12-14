@@ -97,8 +97,8 @@
                 <span class="muted-label">Ліміт</span>
                 <div class="seg-group">
                   <button type="button" class="seg-btn" data-limit="102" onclick="setPowerLimit(102)">40%</button>
-                  <button type="button" class="seg-btn" data-limit="178" onclick="setPowerLimit(178)">70%</button>
-                  <button type="button" class="seg-btn active" data-limit="255" onclick="setPowerLimit(255)">100%</button>
+                  <button type="button" class="seg-btn active" data-limit="178" onclick="setPowerLimit(178)">70%</button>
+                  <button type="button" class="seg-btn" data-limit="255" onclick="setPowerLimit(255)">100%</button>
                 </div>
               </div>
               <div class="seg-group">
@@ -339,7 +339,10 @@
 
         <div class="scan-progress-wrap hidden" id="scan-progress-wrap">
           <div class="scan-progress-bar"><div class="scan-progress-fill" id="scan-progress-fill"></div></div>
-          <div class="scan-progress-text" id="scan-progress-text">Сканування...</div>
+          <div class="scan-progress-row">
+            <div class="scan-progress-text" id="scan-progress-text">Сканування...</div>
+            <button type="button" class="btn-ghost-sm" onclick="cancelOperatorScan()">Скасувати</button>
+          </div>
         </div>
 
         <p class="helper-text">Натисніть «Сканувати», станьте у кадр і повільно оберніться на 360° (спереду, збоку, зі спини).</p>
@@ -477,8 +480,8 @@
                 </label>
               </div>
               <div class="checks-grid-2 mt-10">
-                <label class="checkbox-label"><input type="checkbox" data-key="invert_left_motor" checked><span>Інверсія лівого мотора</span></label>
-                <label class="checkbox-label"><input type="checkbox" data-key="invert_right_motor" checked><span>Інверсія правого мотора</span></label>
+                <label class="checkbox-label"><input type="checkbox" data-key="invert_left_motor"><span>Інверсія лівого мотора</span></label>
+                <label class="checkbox-label"><input type="checkbox" data-key="invert_right_motor"><span>Інверсія правого мотора</span></label>
                 <label class="checkbox-label"><input type="checkbox" data-key="camera_hflip"><span>Дзеркало камери (H-Flip)</span></label>
                 <label class="checkbox-label"><input type="checkbox" data-key="camera_vflip"><span>Переворот камери (V-Flip)</span></label>
               </div>
