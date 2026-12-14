@@ -373,6 +373,99 @@
             <button type="button" class="btn-outline-sm" id="btn-sensor-bypass" onclick="toggleSensorBypass()">Увімкнути</button>
           </div>
 
+          <!-- Quick AI & Drive Tuning Panel (instant auto-save sliders) -->
+          <div class="quick-tune-box" id="quick-tune-box">
+            <div class="quick-tune-head">
+              <div>
+                <div class="quick-tune-title">Швидкий тюнінг ШІ-руху</div>
+                <div class="quick-tune-sub">Зміни застосовуються й зберігаються миттєво без перезапуску</div>
+              </div>
+              <span class="pill-badge ok" id="qt-save-badge">Автозбереження</span>
+            </div>
+
+            <div class="qt-grid">
+              <div class="qt-item">
+                <div class="qt-row">
+                  <span class="qt-label">Макс. потужність вперед</span>
+                  <span class="qt-val mono-small" id="qt-val-fwd">100% (255)</span>
+                </div>
+                <input type="range" class="qt-slider" id="qt-speed-fwd" min="60" max="255" step="5" value="255">
+                <div class="qt-presets">
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('speed_max_forward_pwm', 153)">60%</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('speed_max_forward_pwm', 204)">80%</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('speed_max_forward_pwm', 255)">100%</button>
+                </div>
+              </div>
+
+              <div class="qt-item">
+                <div class="qt-row">
+                  <span class="qt-label">Макс. потужність повороту</span>
+                  <span class="qt-val mono-small" id="qt-val-steer">100% (255)</span>
+                </div>
+                <input type="range" class="qt-slider" id="qt-steer-max" min="60" max="255" step="5" value="255">
+                <div class="qt-presets">
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_max_pwm', 153)">60%</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_max_pwm', 204)">80%</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_max_pwm', 255)">100%</button>
+                </div>
+              </div>
+
+              <div class="qt-item">
+                <div class="qt-row">
+                  <span class="qt-label">Дистанція зупинки до людини</span>
+                  <span class="qt-val mono-small" id="qt-val-dist">1.25 м (280 px)</span>
+                </div>
+                <input type="range" class="qt-slider" id="qt-follow-dist" min="0.80" max="2.50" step="0.05" value="1.25">
+                <div class="qt-presets">
+                  <button type="button" class="qt-chip" onclick="applyQuickFollowDist(1.0)">1.0 м</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickFollowDist(1.25)">1.25 м</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickFollowDist(1.5)">1.5 м</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickFollowDist(1.8)">1.8 м</button>
+                </div>
+              </div>
+
+              <div class="qt-item">
+                <div class="qt-row">
+                  <span class="qt-label">Стоп перед перешкодою (УЗ)</span>
+                  <span class="qt-val mono-small" id="qt-val-stop">35 см</span>
+                </div>
+                <input type="range" class="qt-slider" id="qt-obs-stop" min="15" max="80" step="1" value="35">
+                <div class="qt-presets">
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_stop_cm', 25)">25 см</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_stop_cm', 35)">35 см</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_stop_cm', 50)">50 см</button>
+                  <span class="qt-hint hidden" id="qt-stop-hint">ESP32 мін. 35 см</span>
+                </div>
+              </div>
+
+              <div class="qt-item">
+                <div class="qt-row">
+                  <span class="qt-label">Сповільнення (УЗ)</span>
+                  <span class="qt-val mono-small" id="qt-val-slow">75 см</span>
+                </div>
+                <input type="range" class="qt-slider" id="qt-obs-slow" min="40" max="180" step="5" value="75">
+                <div class="qt-presets">
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_slow_cm', 60)">60 см</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_slow_cm', 75)">75 см</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_slow_cm', 100)">100 см</button>
+                </div>
+              </div>
+
+              <div class="qt-item">
+                <div class="qt-row">
+                  <span class="qt-label">Мертва зона повороту</span>
+                  <span class="qt-val mono-small" id="qt-val-db">18 px</span>
+                </div>
+                <input type="range" class="qt-slider" id="qt-steer-db" min="4" max="60" step="2" value="18">
+                <div class="qt-presets">
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_px', 12)">12 px</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_px', 18)">18 px</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_px', 32)">32 px</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- Accordion Group 1: AI & Ultrasonic Safety (5 params) -->
           <details class="settings-group" open>
             <summary>ШІ-розпізнавання та безпека (датчики)</summary>
@@ -423,7 +516,7 @@
                 </label>
                 <label class="field">
                   <span>PWM кута</span>
-                  <input type="number" step="1" min="45" max="180" data-key="corner_pass_pwm" value="85">
+                  <input type="number" step="1" min="45" max="255" data-key="corner_pass_pwm" value="200">
                 </label>
                 <label class="field">
                   <span>Пошук 180° (с)</span>
@@ -431,7 +524,7 @@
                 </label>
                 <label class="field">
                   <span>PWM розвороту</span>
-                  <input type="number" step="1" min="45" max="180" data-key="search_pivot_pwm" value="95">
+                  <input type="number" step="1" min="45" max="255" data-key="search_pivot_pwm" value="255">
                 </label>
               </div>
             </div>
@@ -464,11 +557,11 @@
                 </label>
                 <label class="field">
                   <span>Макс. PWM повороту</span>
-                  <input type="number" step="1" min="50" max="255" data-key="steer_max_pwm" value="135">
+                  <input type="number" step="1" min="50" max="255" data-key="steer_max_pwm" value="255">
                 </label>
                 <label class="field">
                   <span>Макс. PWM вперед</span>
-                  <input type="number" step="1" min="60" max="255" data-key="speed_max_forward_pwm" value="185">
+                  <input type="number" step="1" min="60" max="255" data-key="speed_max_forward_pwm" value="255">
                 </label>
                 <label class="field">
                   <span>Мін. PWM старту</span>
@@ -494,7 +587,7 @@
             <div class="fields-grid-3">
               <label class="field">
                 <span>Steer Kp</span>
-                <input type="number" step="0.01" min="0" max="10" data-key="steer_kp" value="0.42">
+                <input type="number" step="0.01" min="0" max="10" data-key="steer_kp" value="1.60">
               </label>
               <label class="field">
                 <span>Steer Ki</span>
@@ -506,7 +599,7 @@
               </label>
               <label class="field">
                 <span>Speed Kp</span>
-                <input type="number" step="0.01" min="0" max="10" data-key="speed_kp" value="0.90">
+                <input type="number" step="0.01" min="0" max="10" data-key="speed_kp" value="1.50">
               </label>
               <label class="field">
                 <span>Speed Ki</span>

@@ -816,6 +816,74 @@ body {
 .bypass-title { font-weight: 700; font-size: 13px; }
 .bypass-sub { font-size: 11.5px; color: var(--muted); }
 
+/* QUICK AI TUNING PANEL (in System tab) */
+.quick-tune-box {
+  background: #10131a;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  border-radius: 10px;
+  padding: 13px 14px;
+  margin-bottom: 12px;
+}
+.quick-tune-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.quick-tune-title { font-weight: 700; font-size: 13.5px; }
+.quick-tune-sub { font-size: 11.5px; color: var(--muted); }
+.qt-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.qt-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.qt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.qt-label { font-size: 12px; color: var(--muted); }
+.qt-val { font-weight: 700; color: var(--text); white-space: nowrap; }
+.qt-slider {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--green);
+  cursor: pointer;
+}
+.qt-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.qt-chip {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+.qt-chip:hover { color: var(--text); border-color: var(--border-light); background: var(--surface-3); }
+.qt-hint { font-size: 11px; color: #fbbf24; margin-left: auto; }
+@media (max-width: 720px) {
+  .qt-grid { grid-template-columns: 1fr; }
+}
+
 .settings-group {
   background: #10131a;
   border: 1px solid var(--border);
