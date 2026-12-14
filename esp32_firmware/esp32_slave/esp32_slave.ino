@@ -50,8 +50,8 @@ constexpr uint8_t PIN_R_EN   = 13;  // Enable -> ENA + ENB (remove stock jumpers
 //   3 = Right (D4 · HC-SR04, 5V + 1k/2k divider on ECHO -> 3.3V)
 constexpr uint8_t NUM_SENSORS = 4;
 
-constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 19, 17, 18};
-constexpr uint8_t ECHO_PINS[NUM_SENSORS] = {34, 39, 35, 36}; // Input-only GPIOs
+constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 18, 19, 17};
+constexpr uint8_t ECHO_PINS[NUM_SENSORS] = {34, 36, 39, 35}; // Input-only GPIOs
 
 // ============================================================================
 // 2. CONTROL, PWM & SAFETY CONSTANTS
@@ -71,9 +71,9 @@ constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/wat
 // Hardware motor polarity inversion (applied AFTER front/rear obstacle interlock!).
 // Matches current 4WD L298N chassis wiring so UART <CMD,+L,+R> ALWAYS means physical forward
 // and <CMD,-L,-R> ALWAYS means physical reverse (keeping D1 front / D2 rear interlocks aligned).
-// Keep invert_left_motor / invert_right_motor OFF on RPi to avoid breaking ESP32 interlock polarity!
-constexpr bool INVERT_LEFT_MOTOR  = false;
-constexpr bool INVERT_RIGHT_MOTOR = false;
+// Keep invert_left_motor / invert_right_motor OFF on RPi to avoid double inversion!
+constexpr bool INVERT_LEFT_MOTOR  = true;
+constexpr bool INVERT_RIGHT_MOTOR = true;
 
 // Safety & Timing Thresholds
 constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward (D1 <= 35) & reverse (D2 <= 35)
