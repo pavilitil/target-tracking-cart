@@ -82,17 +82,17 @@ class CartConfig:
     hold_band_near_px: int = 65
 
     # --- Angular PID (Steering by horizontal error cx - frame_width/2) ---
-    steer_kp: float = 0.42
+    steer_kp: float = 1.60
     steer_ki: float = 0.015
     steer_kd: float = 0.085
     steer_deadband_px: int = 18         # Avoid worm-gear hunting when person is centered
-    steer_max_pwm: int = 135            # Max differential steering effort
+    steer_max_pwm: int = 255            # Full 100% differential steering torque for 4WD skid-steer
 
     # --- Linear PID (Speed by box_height error: target_box_height - box_height) ---
-    speed_kp: float = 0.90
+    speed_kp: float = 1.50
     speed_ki: float = 0.020
     speed_kd: float = 0.140
-    speed_max_forward_pwm: int = 185    # Safe cruising speed with 5-10 kg load
+    speed_max_forward_pwm: int = 255    # Full 100% AI drive power (tunable live in Web UI)
     speed_max_reverse_pwm: int = 0      # Disable blind auto-reverse by default
 
     # Smooth acceleration / deceleration limits on RPi side (PWM units per control tick @ 30Hz)
@@ -107,9 +107,9 @@ class CartConfig:
     corner_wall_cm: int = 32            # Side wall threshold indicating cart is beside a corner wall
     corner_clear_cm: int = 65           # Side clearance threshold signaling open passage around corner
     corner_pass_max_s: float = 1.8      # Max straight-ahead time to clear corner wall before pivoting
-    corner_pass_pwm: int = 85           # Gentle forward PWM while passing wall corner
+    corner_pass_pwm: int = 200          # Forward PWM while passing wall corner (4WD load)
     search_pivot_max_s: float = 3.8     # Max 180° tank-turn search duration before safe stop
-    search_pivot_pwm: int = 95          # Tank-turn angular PWM during 180° search
+    search_pivot_pwm: int = 255         # Full 100% tank-turn angular PWM during 180° search
 
     # --- Motor PWM & Calibration Limits ---
     max_pwm: int = 255
@@ -147,9 +147,9 @@ class CartConfig:
         "corner_wall_cm": (15, 80),
         "corner_clear_cm": (35, 150),
         "corner_pass_max_s": (0.4, 5.0),
-        "corner_pass_pwm": (45, 180),
+        "corner_pass_pwm": (45, 255),
         "search_pivot_max_s": (1.0, 8.0),
-        "search_pivot_pwm": (45, 180),
+        "search_pivot_pwm": (45, 255),
         # Group 3: Motors, Speed, Distance & Camera (9 numeric + 4 bool below)
         "target_box_height_px": (120, 440),
         "distance_calib_k": (100.0, 1000.0),

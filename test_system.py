@@ -122,6 +122,22 @@ def test_1_dual_pid_fused_us_and_360_safety():
     )
     assert m_cl["distance_source"] == "CAMERA", f"Far US reading must not override close camera target: {m_cl}"
     assert l_cl <= 0 and r_cl <= 0, f"Cart must not accelerate forward into close person: L={l_cl}, R={r_cl}"
+    # 1i. 4WD 100% AI turning torque & full-power forward drive
+    ctrl_turn = DualPIDCartController(CartConfig())
+    for step in range(12):
+        l_t, r_t, _ = ctrl_turn.compute_auto_command(
+            detected=True, cx=480, cy=240, box_height=280,
+            sensors_cm=(130, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033
+        )
+    assert l_t == 255 and r_t == -255, f"Expected full 100% 4WD tank turn right: L={l_t}, R={r_t}"
+
+    ctrl_fwd = DualPIDCartController(CartConfig())
+    for step in range(15):
+        l_f, r_f, _ = ctrl_fwd.compute_auto_command(
+            detected=True, cx=320, cy=240, box_height=160,
+            sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033
+        )
+    assert l_f == 255 and r_f == 255, f"Expected full 100% AI forward drive: L={l_f}, R={r_f}"
     print("[PASS] 1/8 Dual PID, FUSED_US, 360° Front+Rear safety, TTC, Crouch & Occlusion verified.")
 
 
@@ -182,11 +198,13 @@ def test_2_corridor_pass_corner_and_search_pivot():
             detected=True, cx=320, cy=240, box_height=240,
             sensors_cm=(200, 200, 160, 160), vx=0.0, v_box_height=0.0, now=300.5 + step * 0.4
         )
-    l_c, r_c, m_c = ctrl2.compute_auto_command(
-        detected=False, cx=320, cy=240, box_height=0,
-        sensors_cm=(200, 200, 160, 160), now=303.0
-    )
-    assert l_c == 0 and r_c == 0 and m_c["nav_state"] == "NONE", (
+    for step in range(4):
+        l_c, r_c, m_c = ctrl2.compute_auto_command(
+            detected=False, cx=320, cy=240, box_height=0,
+            sensors_cm=(200, 200, 160, 160), now=303.0 + step * 0.05
+        )
+        assert m_c["nav_state"] == "NONE" and m_c["angular_pwm"] == 0.0
+    assert l_c == 0 and r_c == 0 and ctrl2.status_reason == "TARGET_LOST_SOFT_STOP", (
         f"Stale exit_dir should have cleared after staying centered: L={l_c}, R={r_c}, m={m_c}"
     )
 
@@ -513,7 +531,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/")
         assert res.status_code == 200
         html = res.get_data(as_text=True)
-        for marker in ("Пульт", "Датчики", "Система", "Огляд перешкод", "Скановані люди", "Тестовий режим"):
+        for marker in ("Пульт", "Датчики", "Система", "Огляд перешкод", "Скановані люди", "Тестовий режим", "Швидкий тюнінг ШІ-руху"):
             assert marker in html, f"Missing UI section: {marker}"
 
         # 2. PWA Manifest

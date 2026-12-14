@@ -267,10 +267,12 @@ class DualPIDCartController:
             else:
                 self._center_stable_since = None
 
-            # 1. Angular Error (Steering)
+            # 1. Angular Error (Steering) — full configured turn torque for 4WD skid-steer
             error_x = float(offset_x)
             error_x_rate = float(vx) if vx is not None else None
             raw_angular = self.steering_pid.update(error_x, now, error_rate=error_x_rate)
+            if abs(raw_angular) > 0.0:
+                raw_angular = math.copysign(float(self.cfg.steer_max_pwm), raw_angular)
 
             # 2. Sensor Fusion (Camera + Front US-025A D1 -> FUSED_US)
             # Guard: never allow a far wall behind the person (between legs) to pull a close
@@ -329,11 +331,18 @@ class DualPIDCartController:
                     raw_linear = 0.0
                     self.status_reason = "TTC_LOOMING_BRAKE"
                 elif raw_linear > 0:
-                    align_scale = max(0.30, 1.0 - (abs(error_x) / 220.0) ** 2)
-                    raw_linear *= align_scale
-                    self.status_reason = (
-                        "FOLLOWING_FUSED_US" if distance_source == "FUSED_US" else "FOLLOWING_FORWARD"
-                    )
+                    # Full configured AI forward drive power, with 4WD tank-turn priority when off-center
+                    raw_linear = float(self.cfg.speed_max_forward_pwm)
+                    turn_pivot_thresh = max(self.cfg.steer_deadband_px + 32, 50)
+                    if abs(raw_angular) > 0.0 and abs(error_x) > turn_pivot_thresh:
+                        raw_linear = 0.0
+                        self.status_reason = "TURNING_TO_TARGET"
+                    else:
+                        if abs(raw_angular) > 0.0:
+                            raw_linear *= 0.55
+                        self.status_reason = (
+                            "FOLLOWING_FUSED_US" if distance_source == "FUSED_US" else "FOLLOWING_FORWARD"
+                        )
                 elif raw_linear < 0:
                     self.status_reason = "TOO_CLOSE_BACKING_OFF"
                 else:

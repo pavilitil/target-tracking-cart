@@ -16,6 +16,9 @@ let diagLogsText = "";
 let telemetryInFlight = false;
 let telemetryFailCount = 0;
 let wasScanActive = false;
+let currentCalibK = 350.0;
+let quickTuneTimer = null;
+let quickTunePending = {};
 
 // Keyboard & Manual vector state
 const pressedKeys = new Set();
@@ -551,9 +554,12 @@ function renderScanStatus(scan) {
   }
 }
 
-// ---------------- 31 SYSTEM SETTINGS ----------------
+// ---------------- 31 SYSTEM SETTINGS & QUICK AI TUNING ----------------
 function populateSettingsForm(settings) {
   if (!settings) return;
+  if (typeof settings.distance_calib_k === "number" && settings.distance_calib_k > 0) {
+    currentCalibK = settings.distance_calib_k;
+  }
   document.querySelectorAll("[data-key]").forEach((el) => {
     const key = el.dataset.key;
     if (!(key in settings)) return;
@@ -563,6 +569,157 @@ function populateSettingsForm(settings) {
       el.value = settings[key];
     }
   });
+  syncQuickTuneFromSettings(settings);
+}
+
+function setQuickBadge(text, cls = "ok") {
+  const badge = document.getElementById("qt-save-badge");
+  if (!badge) return;
+  badge.textContent = text;
+  badge.className = `pill-badge ${cls}`;
+}
+
+function updateQuickTuneReadouts() {
+  const fwdEl = document.getElementById("qt-speed-fwd");
+  const steerEl = document.getElementById("qt-steer-max");
+  const distEl = document.getElementById("qt-follow-dist");
+  const stopEl = document.getElementById("qt-obs-stop");
+  const slowEl = document.getElementById("qt-obs-slow");
+  const dbEl = document.getElementById("qt-steer-db");
+
+  if (fwdEl) {
+    const v = Number(fwdEl.value);
+    const el = document.getElementById("qt-val-fwd");
+    if (el) el.textContent = `${Math.round((v / 255) * 100)}% (${v})`;
+  }
+  if (steerEl) {
+    const v = Number(steerEl.value);
+    const el = document.getElementById("qt-val-steer");
+    if (el) el.textContent = `${Math.round((v / 255) * 100)}% (${v})`;
+  }
+  if (distEl) {
+    const m = Number(distEl.value);
+    const bh = Math.max(120, Math.min(440, Math.round(currentCalibK / Math.max(0.5, m))));
+    const el = document.getElementById("qt-val-dist");
+    if (el) el.textContent = `${m.toFixed(2)} м (${bh} px)`;
+  }
+  if (stopEl) {
+    const cm = Number(stopEl.value);
+    const el = document.getElementById("qt-val-stop");
+    if (el) el.textContent = `${cm} см`;
+    const hint = document.getElementById("qt-stop-hint");
+    if (hint) hint.classList.toggle("hidden", cm >= 35);
+  }
+  if (slowEl) {
+    const cm = Number(slowEl.value);
+    const el = document.getElementById("qt-val-slow");
+    if (el) el.textContent = `${cm} см`;
+  }
+  if (dbEl) {
+    const px = Number(dbEl.value);
+    const el = document.getElementById("qt-val-db");
+    if (el) el.textContent = `${px} px`;
+  }
+}
+
+function syncQuickTuneFromSettings(settings) {
+  if (!settings) return;
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el && val !== undefined) {
+      el.value = val;
+    }
+  };
+  setVal("qt-speed-fwd", settings.speed_max_forward_pwm);
+  setVal("qt-steer-max", settings.steer_max_pwm);
+  setVal("qt-obs-stop", settings.obstacle_stop_cm);
+  setVal("qt-obs-slow", settings.obstacle_slow_cm);
+  setVal("qt-steer-db", settings.steer_deadband_px);
+  if (settings.target_box_height_px) {
+    const k = Number(settings.distance_calib_k || currentCalibK || 350);
+    const distM = Math.max(0.8, Math.min(2.5, k / Number(settings.target_box_height_px)));
+    setVal("qt-follow-dist", (Math.round(distM * 20) / 20).toFixed(2));
+  }
+  updateQuickTuneReadouts();
+}
+
+function queueQuickSettingsPatch(patch) {
+  Object.assign(quickTunePending, patch);
+  Object.entries(patch).forEach(([k, v]) => {
+    const inp = document.querySelector(`[data-key="${k}"]`);
+    if (inp && document.activeElement !== inp) inp.value = v;
+  });
+  setQuickBadge("Збереження...", "warn");
+  if (quickTuneTimer) clearTimeout(quickTuneTimer);
+  quickTuneTimer = setTimeout(async () => {
+    const toSend = { ...quickTunePending };
+    quickTunePending = {};
+    try {
+      const res = await apiPost("/api/settings", toSend);
+      if (res.ok) {
+        if (res.settings) populateSettingsForm(res.settings);
+        setQuickBadge("Збережено ✓", "ok");
+      } else {
+        setQuickBadge("Помилка", "err");
+      }
+    } catch (_) {
+      setQuickBadge("Немає зв'язку", "err");
+    }
+  }, 160);
+}
+
+function applyQuickSetting(key, val) {
+  const idMap = {
+    speed_max_forward_pwm: "qt-speed-fwd",
+    steer_max_pwm: "qt-steer-max",
+    obstacle_stop_cm: "qt-obs-stop",
+    obstacle_slow_cm: "qt-obs-slow",
+    steer_deadband_px: "qt-steer-db",
+  };
+  const el = document.getElementById(idMap[key]);
+  if (el) el.value = val;
+  const patch = { [key]: val };
+  if (key === "steer_max_pwm") patch.search_pivot_pwm = val;
+  updateQuickTuneReadouts();
+  queueQuickSettingsPatch(patch);
+}
+
+function applyQuickFollowDist(meters) {
+  const m = Math.max(0.8, Math.min(2.5, Number(meters)));
+  const el = document.getElementById("qt-follow-dist");
+  if (el) el.value = m.toFixed(2);
+  const bh = Math.max(120, Math.min(440, Math.round(currentCalibK / m)));
+  updateQuickTuneReadouts();
+  queueQuickSettingsPatch({ target_box_height_px: bh });
+}
+
+function initQuickTuneSliders() {
+  const bindNum = (id, key, extraFn = null) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      updateQuickTuneReadouts();
+      const val = Number(el.value);
+      const patch = { [key]: val };
+      if (extraFn) extraFn(patch, val);
+      queueQuickSettingsPatch(patch);
+    });
+  };
+  bindNum("qt-speed-fwd", "speed_max_forward_pwm");
+  bindNum("qt-steer-max", "steer_max_pwm", (p, v) => { p.search_pivot_pwm = v; });
+  bindNum("qt-obs-stop", "obstacle_stop_cm");
+  bindNum("qt-obs-slow", "obstacle_slow_cm");
+  bindNum("qt-steer-db", "steer_deadband_px");
+
+  const distEl = document.getElementById("qt-follow-dist");
+  if (distEl) {
+    distEl.addEventListener("input", () => {
+      const m = Number(distEl.value);
+      const bh = Math.max(120, Math.min(440, Math.round(currentCalibK / Math.max(0.5, m))));
+      updateQuickTuneReadouts();
+      queueQuickSettingsPatch({ target_box_height_px: bh });
+    });
+  }
 }
 
 function collectSettingsForm() {
@@ -729,6 +886,7 @@ function formatHeaderSubtitle(data) {
   }
   if (reason.includes("PASS_CORNER")) return "Авто — обхід кута";
   if (reason.includes("SEARCH_PIVOT")) return "Авто — розворот 180° (пошук)";
+  if (reason.includes("TURNING_TO_TARGET")) return "Авто — розворот на оператора";
   if (reason.includes("OBSTACLE")) return "Авто — перешкода (стоп)";
   if (reason.includes("TARGET_DIST_OK")) return "Авто — утримання дистанції 1.0–1.5 м";
   if (reason.includes("FOLLOWING")) return "Авто — супровід оператора";
@@ -934,6 +1092,7 @@ window.addEventListener("DOMContentLoaded", () => {
   initJoystick();
   initDpad();
   initKeyboard();
+  initQuickTuneSliders();
   renderModeUI(currentMode);
 
   pollTelemetry();
