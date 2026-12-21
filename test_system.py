@@ -534,7 +534,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/api/logs")
         assert res.status_code == 200
         diag = res.get_json()
-        assert len(diag["stages"]) == 5 and "360°" in diag["stages"][3]["name"]
+        assert len(diag["stages"]) == 5 and "ESP32" in diag["stages"][3]["name"]
 
         # 4. Settings update (all 31) & reset
         res = client.post("/api/settings", json={"corner_clear_cm": 70, "steer_kp": 0.52})
