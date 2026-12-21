@@ -515,7 +515,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/")
         assert res.status_code == 200
         html = res.get_data(as_text=True)
-        for marker in ("Пульт", "Датчики", "Система", "Огляд перешкод", "Скановані люди", "Тестовий режим", "Швидкий тюнінг ШІ-руху"):
+        for marker in ("Пульт", "Датчики", "Система", "Огляд перешкод", "Скановані люди", "Тестовий режим", "Швидкі налаштування руху"):
             assert marker in html, f"Missing UI section: {marker}"
 
         # 2. PWA Manifest

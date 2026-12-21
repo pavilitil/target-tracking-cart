@@ -444,7 +444,7 @@ class RobotCartSupervisor:
                 {"id": "camera", "name": "1. Камера", "status": cam_status, "detail": cam_detail},
                 {"id": "ai", "name": "2. ШІ-трекер", "status": ai_status, "detail": ai_detail},
                 {"id": "uart", "name": "3. UART USB", "status": uart_status, "detail": uart_detail},
-                {"id": "esp32", "name": "4. ESP32 + Датчики 360°", "status": esp_status, "detail": esp_detail},
+                {"id": "esp32", "name": "4. ESP32 + датчики", "status": esp_status, "detail": esp_detail},
                 {"id": "rpi", "name": "5. RPi4 Живлення/CPU", "status": rpi_status, "detail": rpi_detail},
             ],
             "logs": ring_log_handler.get_entries(),

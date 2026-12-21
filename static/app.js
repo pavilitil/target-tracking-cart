@@ -1,4 +1,4 @@
-/* Target Tracking Assistant Cart — Nov 30 3-Tab Web UI Controller */
+/* Cart web UI: tabs, manual drive, settings, telemetry polling */
 
 let activeTab = "control";
 let currentMode = "STOP";
@@ -26,7 +26,7 @@ let dpadVector = { x: 0, y: 0, active: false };
 let joyVector = { x: 0, y: 0, active: false };
 let manualSendTimer = null;
 
-// ---------------- AUDIO ALERTS ----------------
+// Audio alerts
 function unlockAudioContext() {
   if (!audioCtx) {
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
@@ -65,7 +65,7 @@ function toggleAudioAlarm() {
   }
 }
 
-// ---------------- TABS & VIDEO PAUSE ----------------
+// Tabs and video pause
 function switchTab(tabName) {
   activeTab = tabName;
   document.querySelectorAll(".tab-btn").forEach((b) => {
@@ -112,7 +112,7 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("blur", resetAllManualInputs);
 
-// ---------------- API HELPERS ----------------
+// API helpers
 async function apiPost(url, payload = {}) {
   const res = await fetch(url, {
     method: "POST",
@@ -165,7 +165,7 @@ function setManualStyle(style) {
   document.getElementById("manual-dpad-wrap").classList.toggle("hidden", style !== "dpad");
 }
 
-// ---------------- MANUAL DRIVE (JOYSTICK, DPAD, WASD) ----------------
+// Manual drive: joystick, d-pad, WASD
 function computeManualVector() {
   if (joyVector.active) return { x: joyVector.x, y: joyVector.y };
   if (dpadVector.active) return { x: dpadVector.x, y: dpadVector.y };
@@ -319,7 +319,7 @@ function initKeyboard() {
   });
 }
 
-// ---------------- QUICK ACTIONS ----------------
+// Quick actions
 async function toggleTargetLock() {
   try {
     const res = await apiPost("/api/target_lock", { lock: !targetLocked });
@@ -370,7 +370,7 @@ async function toggleSensorBypass() {
     if (res.ok) {
       sensorBypass = Boolean(res.sensor_bypass);
       renderSensorBypassUI();
-      showSettingsToast(sensorBypass ? "Тестовий режим (без датчиків) УВІМКНЕНО" : "Тестовий режим вимкнено — захист 360° активний");
+      showSettingsToast(sensorBypass ? "Тестовий режим увімкнено — датчики ігноруються" : "Тестовий режим вимкнено — датчики знову зупиняють візок");
     }
   } catch (err) {
     console.error("Bypass toggle error:", err);
@@ -387,7 +387,7 @@ function renderSensorBypassUI() {
   }
 }
 
-// ---------------- 360° OPERATORS DATABASE ----------------
+// Operator database
 async function fetchOperators() {
   try {
     const res = await fetch("/api/operators");
@@ -449,7 +449,7 @@ async function cancelOperatorScan() {
     const res = await apiPost("/api/operators/cancel", {});
     if (res.ok && res.scan) {
       renderScanStatus(res.scan);
-      showSettingsToast("Сканування скасовано.");
+      showSettingsToast("Сканування скасовано");
     }
   } catch (err) {
     console.error("Cancel scan error:", err);
@@ -554,7 +554,7 @@ function renderScanStatus(scan) {
   }
 }
 
-// ---------------- 31 SYSTEM SETTINGS & QUICK AI TUNING ----------------
+// Settings and quick tuning
 function populateSettingsForm(settings) {
   if (!settings) return;
   if (typeof settings.distance_calib_k === "number" && settings.distance_calib_k > 0) {
@@ -773,7 +773,7 @@ function showSettingsToast(msg) {
   }, 4500);
 }
 
-// ---------------- DIAGNOSTICS ----------------
+// Diagnostics
 async function fetchDiagnostics() {
   try {
     const res = await fetch("/api/logs");
@@ -836,7 +836,7 @@ async function clearDiagLog() {
   fetchDiagnostics();
 }
 
-// ---------------- TELEMETRY POLLING ----------------
+// Telemetry polling
 function setBiBar(fillId, pwm) {
   const fill = document.getElementById(fillId);
   if (!fill) return;
@@ -857,7 +857,7 @@ function updateRadarCell(valId, barId, boxId, cm, stopCm) {
   const valEl = document.getElementById(valId);
   const barEl = document.getElementById(barId);
   const boxEl = document.getElementById(boxId);
-  if (valEl) valEl.textContent = `${cm} см`;
+  if (valEl) valEl.innerHTML = `${Math.round(cm)}<span class="unit"> см</span>`;
   const pct = Math.max(4, Math.min(100, Math.round((cm / 400) * 100)));
   const danger = cm <= stopCm;
   const warn = !danger && cm < stopCm * 2;
@@ -1024,7 +1024,7 @@ async function pollTelemetry() {
     syncWhitelistCheckboxes(Boolean(ops.whitelist_only), Number(ops.count || 0));
     if (ops.scan) renderScanStatus(ops.scan);
 
-    // Tab 2: 360° Radar & Telemetry
+    // Sensors tab
     const radEsp = document.getElementById("radar-esp-badge");
     if (radEsp) {
       radEsp.textContent = `ESP32: ${s.esp_state || "OK"}`;
@@ -1043,7 +1043,7 @@ async function pollTelemetry() {
     document.getElementById("t-dist").textContent = v.detected ? `${Number(v.distance_m).toFixed(2)} м` : "-- м";
     document.getElementById("t-bh").textContent = `${v.box_height || 0} px`;
     document.getElementById("t-cam-fps").textContent = `${Number(d.fps || 0).toFixed(1)} FPS · ${v.detector || "AI"}`;
-    document.getElementById("t-cpu-pwr").textContent = `${temp.toFixed(1)}°C · ${t.undervoltage ? "5V LOW!" : "5V OK"}`;
+    document.getElementById("t-cpu-pwr").textContent = `${temp.toFixed(1)}°C · ${t.undervoltage ? "5V LOW" : "5V OK"}`;
     document.getElementById("t-uart-pkt").textContent = s.last_tx || "<CMD,0,0>";
     document.getElementById("t-uart-cnt").textContent = `${s.tx_count || 0} / ${s.rx_count || 0}`;
 
@@ -1087,7 +1087,7 @@ function escapeHtml(str) {
     .replaceAll("'", "&#39;");
 }
 
-// ---------------- INIT ----------------
+// Init
 window.addEventListener("DOMContentLoaded", () => {
   initJoystick();
   initDpad();
