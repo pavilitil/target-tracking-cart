@@ -4,10 +4,10 @@
 
 ## Залізо
 
-- **Master:** Raspberry Pi 4 (Debian 64-bit) + CSI-камера Waveshare OV5647 (`60.6°` FOV, `640x480 @ 30 FPS`).
+- **Master:** Raspberry Pi 4 (Debian 64-bit) + CSI-камера Waveshare OV5647 (`640x480 @ 30 FPS`; кут огляду в конфігу `60.6°` не підтверджений даташитом — стандартний OV5647 має ~53.5° по горизонталі).
 - **Slave:** ESP32 DevKit V1 (30-pin), підключення по USB UART (`/dev/ttyUSB0`, `115200 baud`).
 - **Привід:** 2× L298N (2 кГц PWM) + 4× JGY-370 12V 160 RPM (4WD).
-- **Датчики (360°):** D1 спереду (`US-025A`, 3.3V), D2 ззаду / D3 зліва / D4 справа (`HC-SR04`).
+- **Датчики:** 4× `HC-SR04` — D1 спереду, D2 ззаду, D3 зліва, D4 справа.
 
 Детальна розпіновка й обмеження живлення/GPIO — у [PINOUT.md](PINOUT.md).
 
@@ -162,7 +162,7 @@ type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh pi@pi.local "mkdir -p ~/.ssh && 
 | `app.py` | Цикл керування (30 FPS), Flask-сервер (`:5000`), REST API та PWA-маніфест |
 | `config.py` | 31 параметр системи, збереження в `settings.json`, валідація та скидання |
 | `vision_tracker.py` | Захоплення відео (`Picamera2` / OpenCV / `DEMO_SIMULATOR`), `YOLOv8n-NCNN`, Alpha-Beta фільтр, HSV Re-ID (`operators.json`), контроль нагріву CPU |
-| `pid_controller.py` | Два ПІД-регулятори (курс і дистанція), `FUSED_US`, обхід кутів (`PASS_CORNER`), розворот пошуку (`SEARCH_PIVOT`), 360° захист |
+| `pid_controller.py` | Два ПІД-регулятори (курс і дистанція), `FUSED_US`, обхід кутів (`PASS_CORNER`), розворот пошуку (`SEARCH_PIVOT`), блокування руху по датчиках |
 | `uart_comm.py` | Протокол `<CMD,L,R[,1]>` / `<STAT,D1,D2,D3,D4,STATE>`, пріоритетний `STOP`, автоперепідключення |
 | `templates/`, `static/` | Web UI / PWA з трьома вкладками (пульт, датчики, система), радаром, джойстиком і діагностикою |
 | `esp32_firmware/esp32_slave/` | Прошивка ESP32 для L298N (2 кГц PWM) та ультразвукових датчиків |
