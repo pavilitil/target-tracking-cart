@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-8-Suite Automated Verification for Target Tracking Assistant Cart (RPi4 Master):
-  1. Dual PID, FUSED_US Sensor Fusion, 360° Front/Rear Safety, Occlusion, Crouch & TTC
-  2. Corridor Navigation: PASS_CORNER & SEARCH_PIVOT 180°
-  3. Alpha-Beta 1D Filter, NCNN Priority, OpenMP Passive Wait & SLEEP_IDLE/ECO_IDLE
-  4. 360° Dual-Zone HSV Re-ID Scanner, operators.json Persistence & Whitelist
-  5. UART Protocol (<CMD,L,R> & <CMD,L,R,1> Bypass, <STAT,...>, RX Stale & Fast STOP)
-  6. 31-Parameter JSON Persistence, Validation & reset_to_defaults()
-  7. Strict MANUAL 360° Front/Rear Clamp, Bench Sensor Bypass & Motor Trim/Inversion
-  8. Flask Web UI, PWA Manifest & All REST API Endpoints
+Test suites (run as a script; no hardware needed):
+  1. PID control: FUSED_US fusion, front/rear stop, occlusion, crouch, TTC
+  2. Corner pass and search pivot
+  3. Alpha-beta filter, NCNN priority, OpenMP wait policy, SLEEP_IDLE/ECO_IDLE
+  4. Operator scan, operators.json persistence, whitelist
+  5. UART protocol, bypass flag, stale RX, fast STOP
+  6. Settings persistence, validation, reset_to_defaults()
+  7. MANUAL mode front/rear clamp, bench bypass, motor trim/inversion
+  8. Flask UI, PWA manifest, REST endpoints
 """
 
 import json
@@ -42,9 +42,7 @@ def _make_person_frame(
     return frame, (x1, y1, x2, y2)
 
 
-# ---------------------------------------------------------------------------
-# SUITE 1: Dual PID, FUSED_US, 360° Front/Rear Safety, Occlusion, Crouch, TTC
-# ---------------------------------------------------------------------------
+# Suite 1: PID, FUSED_US, front/rear stop, occlusion, crouch, TTC
 def test_1_dual_pid_fused_us_and_360_safety():
     cfg = CartConfig()
     ctrl = DualPIDCartController(cfg)
@@ -67,14 +65,14 @@ def test_1_dual_pid_fused_us_and_360_safety():
     )
     assert l == 0 and r == 0 and "TARGET_DIST_OK" in ctrl.status_reason
 
-    # 1c. 360° Front obstacle (D1 < 35 cm) -> hard forward stop
+    # 1c. Front obstacle (D1 < 35 cm) -> hard forward stop
     l, r, _ = ctrl.compute_auto_command(
         detected=True, cx=320, cy=240, box_height=170,
         sensors_cm=(24, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + 0.1
     )
     assert l <= 0 and r <= 0 and "OBSTACLE_FRONT_STOP" in ctrl.status_reason
 
-    # 1d. 360° Rear obstacle (D2 < 35 cm) with reverse enabled -> blocks reverse
+    # 1d. Rear obstacle (D2 < 35 cm) with reverse enabled -> blocks reverse
     cfg_rev = CartConfig(speed_max_reverse_pwm=120)
     ctrl_rev = DualPIDCartController(cfg_rev)
     for step in range(4):
@@ -122,7 +120,7 @@ def test_1_dual_pid_fused_us_and_360_safety():
     )
     assert m_cl["distance_source"] == "CAMERA", f"Far US reading must not override close camera target: {m_cl}"
     assert l_cl <= 0 and r_cl <= 0, f"Cart must not accelerate forward into close person: L={l_cl}, R={r_cl}"
-    # 1i. 4WD 100% AI turning torque & full-power forward drive
+    # 1i. Full-PWM tank turn and forward drive
     ctrl_turn = DualPIDCartController(CartConfig())
     for step in range(12):
         l_t, r_t, _ = ctrl_turn.compute_auto_command(
@@ -138,12 +136,10 @@ def test_1_dual_pid_fused_us_and_360_safety():
             sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033
         )
     assert l_f == 255 and r_f == 255, f"Expected full 100% AI forward drive: L={l_f}, R={r_f}"
-    print("[PASS] 1/8 Dual PID, FUSED_US, 360° Front+Rear safety, TTC, Crouch & Occlusion verified.")
+    print("[PASS] 1/8 PID, FUSED_US, front/rear stop, TTC, crouch, occlusion.")
 
 
-# ---------------------------------------------------------------------------
-# SUITE 2: Corridor Navigation — PASS_CORNER & SEARCH_PIVOT 180°
-# ---------------------------------------------------------------------------
+# Suite 2: PASS_CORNER and SEARCH_PIVOT 180°
 def test_2_corridor_pass_corner_and_search_pivot():
     cfg = CartConfig(
         corner_search_enabled=True,
@@ -219,12 +215,10 @@ def test_2_corridor_pass_corner_and_search_pivot():
         sensors_cm=(200, 200, 15, 100), now=400.6
     )
     assert l_blk == 0 and r_blk == 0 and "BLOCKED_SIDE" in ctrl3.status_reason
-    print("[PASS] 2/8 Corridor navigation (PASS_CORNER -> SEARCH_PIVOT 180° -> safe stop) verified.")
+    print("[PASS] 2/8 PASS_CORNER -> SEARCH_PIVOT 180° -> stop.")
 
 
-# ---------------------------------------------------------------------------
-# SUITE 3: Alpha-Beta 1D Filter, NCNN Priority, OpenMP & SLEEP_IDLE/ECO_IDLE
-# ---------------------------------------------------------------------------
+# Suite 3: Alpha-beta filter, NCNN priority, OpenMP, SLEEP_IDLE/ECO_IDLE
 def test_3_alpha_beta_ncnn_and_thermal_sleep():
     assert os.environ.get("OMP_WAIT_POLICY") == "PASSIVE"
     assert os.environ.get("GOMP_SPINCOUNT") == "0"
@@ -262,12 +256,10 @@ def test_3_alpha_beta_ncnn_and_thermal_sleep():
             assert state == "ECO_IDLE" and abs(fps - 0.8) < 0.01
         finally:
             tracker.stop()
-    print("[PASS] 3/8 OpenMP anti-overheat, Alpha-Beta filter, NCNN priority & SLEEP_IDLE/ECO_IDLE verified.")
+    print("[PASS] 3/8 OpenMP wait policy, alpha-beta filter, NCNN priority, SLEEP_IDLE/ECO_IDLE.")
 
 
-# ---------------------------------------------------------------------------
-# SUITE 4: 360° Dual-Zone HSV Re-ID Scanner, operators.json & Whitelist
-# ---------------------------------------------------------------------------
+# Suite 4: Operator scan, operators.json, whitelist
 def test_4_operator_360_reid_scanner_and_whitelist():
     with tempfile.TemporaryDirectory() as td:
         ops_path = os.path.join(td, "operators.json")
@@ -284,7 +276,7 @@ def test_4_operator_360_reid_scanner_and_whitelist():
                 320, 240, 110, 260, torso_bgr=(25, 210, 45), pants_bgr=(20, 180, 220)
             )
 
-            # Start 360° scan (short duration for deterministic test)
+            # Start scan (short duration for deterministic test)
             res = tracker.start_operator_scan(name="Рома", duration_s=1.0, calibrate_125m=False)
             assert res["ok"] is True
 
@@ -298,7 +290,7 @@ def test_4_operator_360_reid_scanner_and_whitelist():
             assert ops[0]["views_count"] >= 2 and len(ops[0]["thumbnails"]) >= 1
             assert os.path.exists(ops_path)
 
-            # Reload OperatorDatabase from disk -> verify atomic persistence
+            # Reload OperatorDatabase from disk -> verify persistence
             db_reloaded = OperatorDatabase(path=ops_path)
             assert db_reloaded.count() == 1
             pair_owner = extract_dual_zone_hist(owner_frame, owner_bbox)
@@ -313,17 +305,15 @@ def test_4_operator_360_reid_scanner_and_whitelist():
             det_other = tracker.detect(bystander_frame, demo_bbox=bystander_bbox, now=time.monotonic() + 2.0)
             assert det_other.detected is False, "Strict whitelist must reject non-matching bystander!"
 
-            # Delete operator cleanly
+            # Delete operator
             assert tracker.operator_db.delete_operator(ops[0]["id"]) is True
             assert tracker.operator_db.count() == 0
         finally:
             tracker.stop()
-    print("[PASS] 4/8 360° Dual-Zone HSV Re-ID scanner, operators.json persistence & Whitelist verified.")
+    print("[PASS] 4/8 Operator scan, operators.json persistence, whitelist.")
 
 
-# ---------------------------------------------------------------------------
-# SUITE 5: UART Protocol (<CMD,L,R[,1]>), 360° STAT, Fast STOP & RX Stale
-# ---------------------------------------------------------------------------
+# Suite 5: UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX
 def test_5_uart_protocol_and_sensor_bypass():
     cfg = CartConfig()
     bridge = UARTBridge(cfg)
@@ -375,12 +365,10 @@ def test_5_uart_protocol_and_sensor_bypass():
     assert bridge._ser is new_ser and bridge._connected is True and not new_ser.closed
     bridge._close_serial(expected_ser=new_ser)
     assert bridge._ser is None and bridge.is_simulation_mode() is True and new_ser.closed
-    print("[PASS] 5/8 UART protocol (<CMD,L,R[,1]>), 360° STAT, Fast STOP & RX stale fail-safe verified.")
+    print("[PASS] 5/8 UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX.")
 
 
-# ---------------------------------------------------------------------------
-# SUITE 6: 31-Parameter JSON Persistence, Validation & reset_to_defaults()
-# ---------------------------------------------------------------------------
+# Suite 6: Settings persistence, validation, reset_to_defaults()
 def test_6_31_settings_persistence_and_reset():
     cfg = CartConfig()
     all_settings = cfg.settings_dict()
@@ -420,12 +408,10 @@ def test_6_31_settings_persistence_and_reset():
         assert cfg2.reset_to_defaults(spath, save=True) is True
         assert cfg2.invert_left_motor is False and cfg2.invert_right_motor is False
         assert cfg2.settings_dict() == CartConfig.default_settings_dict()
-    print("[PASS] 6/8 All 31 settings validation, atomic JSON persistence & reset_to_defaults() verified.")
+    print("[PASS] 6/8 Settings validation, JSON persistence, reset_to_defaults().")
 
 
-# ---------------------------------------------------------------------------
-# SUITE 7: Strict MANUAL 360° Front/Rear Clamp, Bench Bypass & Calibration
-# ---------------------------------------------------------------------------
+# Suite 7: MANUAL front/rear clamp, bench bypass, calibration
 def test_7_manual_360_clamp_bypass_and_motor_calibration():
     import app as cart_app
 
@@ -510,12 +496,10 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
         sup.set_mode("STOP")
     finally:
         sup.uart._try_connect = orig_try_connect
-    print("[PASS] 7/8 Strict MANUAL 360° Front/Rear clamp, slowdown, hysteresis, bypass & calibration verified.")
+    print("[PASS] 7/8 MANUAL front/rear clamp, slowdown, hysteresis, bypass, calibration.")
 
 
-# ---------------------------------------------------------------------------
-# SUITE 8: Flask Web UI, PWA Manifest & All REST API Endpoints
-# ---------------------------------------------------------------------------
+# Suite 8: Flask UI, PWA manifest, REST endpoints
 def test_8_flask_web_ui_pwa_and_all_api_endpoints():
     import app as cart_app
 
@@ -540,7 +524,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         m = res.get_json()
         assert m["display"] == "standalone" and "Візок" in m["name"]
 
-        # 3. Telemetry & 5-stage 360° Diagnostics
+        # 3. Telemetry & 5-stage diagnostics
         res = client.get("/api/telemetry")
         assert res.status_code == 200
         telem = res.get_json()
@@ -586,14 +570,14 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         assert client.post("/api/operators/scan", json={"name": "Test", "duration_s": float("nan")}).status_code == 400
         assert client.post("/api/mode", json={"mode": "MANUAL"}, headers={"Origin": "http://evil.example"}).status_code == 403
 
-        # 9. Clean logs clear
+        # 9. Clear logs
         assert client.post("/api/logs/clear").get_json()["ok"] is True
     finally:
         sup.pid.update_gains(**orig_settings)
         sup.cfg.save_to_json()
         sup.stop()
         sup.uart._try_connect = orig_try_connect
-    print("[PASS] 8/8 Flask 3-tab Web UI, PWA manifest & all REST API endpoints verified.")
+    print("[PASS] 8/8 Flask UI, PWA manifest, REST endpoints.")
 
 
 if __name__ == "__main__":

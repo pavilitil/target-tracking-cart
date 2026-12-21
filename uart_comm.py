@@ -1,13 +1,11 @@
 """
-Bidirectional UART Communication Module (Raspberry Pi 4 Master <-> ESP32 Slave).
+UART link between the Raspberry Pi 4 and the ESP32.
 Protocol:
   - TX to ESP32:   <CMD,L_PWM,R_PWM>\n or <CMD,L_PWM,R_PWM,1>\n (bench sensor bypass)
   - RX from ESP32: <STAT,D1,D2,D3,D4,STATE>\n
-    where D1=Front (US-025A), D2=Rear (HC-SR04), D3=Left (HC-SR04), D4=Right (HC-SR04)
-Features:
-  - Immediate STOP transmission (< 10 ms wakeup)
-  - Automatic hot-plug reconnection & manual reconnect()
-  - Seamless Simulation Mode fallback when ESP32 is disconnected
+    where D1=Front, D2=Rear, D3=Left, D4=Right (all HC-SR04, cm)
+A STOP is sent immediately (not on the next TX tick). If the ESP32 is not connected, the
+bridge reconnects periodically and runs a simulation mode meanwhile.
 """
 
 import logging
@@ -38,13 +36,13 @@ class UARTBridge:
         self._thread: Optional[threading.Thread] = None
         self._urgent_tx_event = threading.Event()
 
-        # Command state (sensor bypass ALWAYS starts False for safety)
+        # Command state (sensor bypass always starts off)
         self._cmd_left_pwm: int = 0
         self._cmd_right_pwm: int = 0
         self._sensor_bypass: bool = False
         self._last_tx_frame: str = "<CMD,0,0>"
 
-        # Telemetry state from ESP32 (or Simulator): 360° layout (D1 Front, D2 Rear, D3 Left, D4 Right)
+        # Telemetry from ESP32 (or simulator): D1 Front, D2 Rear, D3 Left, D4 Right
         self._d1_front: int = 145
         self._d2_rear: int = 150
         self._d3_left: int = 180
@@ -107,7 +105,7 @@ class UARTBridge:
             self._urgent_tx_event.set()
 
     def send_immediate_stop(self) -> None:
-        """Forces an immediate <CMD,0,0> packet (< 10 ms) to ESP32."""
+        """Sends <CMD,0,0> to the ESP32 immediately (< 10 ms)."""
         with self._lock:
             self._cmd_left_pwm = 0
             self._cmd_right_pwm = 0
@@ -130,7 +128,7 @@ class UARTBridge:
             return self._simulation_mode
 
     def reconnect(self) -> bool:
-        """Closes any existing port and immediately attempts to connect to ESP32."""
+        """Closes the port and tries to connect to the ESP32 right away."""
         with self._conn_lock:
             self._close_serial()
             ok = self._try_connect()
@@ -140,7 +138,7 @@ class UARTBridge:
     def set_simulated_distances(
         self, d1: Optional[int], d2: Optional[int], d3: Optional[int], d4: Optional[int]
     ) -> None:
-        """Allows testing 360° obstacle avoidance in Simulation Mode via the Web UI."""
+        """Overrides simulated distances (cm) for testing obstacle avoidance; any None clears the override."""
         with self._lock:
             if d1 is None or d2 is None or d3 is None or d4 is None:
                 self._sim_obstacle_override = None
@@ -178,7 +176,7 @@ class UARTBridge:
                 "sensor_bypass": self._sensor_bypass,
                 "port": self.cfg.serial_port,
                 "baudrate": self.cfg.serial_baudrate,
-                # 360° canonical keys
+                # Current keys
                 "d1_front": d1,
                 "d2_rear": d2,
                 "d3_left": d3,

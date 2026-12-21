@@ -1,10 +1,8 @@
 """
-Camera Capture (Picamera2 OV5647 CSI / OpenCV V4L2 / Interactive Demo Mode)
-and Asynchronous AI Person Detection & Tracking (YOLOv8n NCNN / PyTorch / Demo Fallback)
-with 1D Alpha-Beta filtering (cx, box_height), short occlusion hold (< 0.4s),
-360° Dual-Zone HSV Re-ID Operator Database (operators.json + Whitelist),
-and Smart Thermal Guard (SLEEP_IDLE / ECO_IDLE / THERMAL_ECO / THERMAL_PROTECT).
-Resolution: 640x480 @ 30 FPS.
+Camera capture (Picamera2 / OpenCV / demo source) and asynchronous YOLOv8n person tracking
+(NCNN, PyTorch or demo fallback) with alpha-beta filtering of cx and box height, a short
+occlusion hold, an HSV-histogram operator database (operators.json) and thermal throttling
+(SLEEP_IDLE / ECO_IDLE / THERMAL_ECO / THERMAL_PROTECT). Frames are 640x480 @ 30 FPS.
 """
 
 import base64
@@ -91,9 +89,9 @@ def read_throttled_bitmask() -> int:
 
 class AlphaBetaFilter1D:
     """
-    Lightweight 1D Alpha-Beta kinematic filter estimating position (x) and velocity (v).
-    Prevents noisy finite-difference D-term spikes in the Dual PID controller and enables
-    smooth constant-velocity coasting between asynchronous AI frames or short occlusions.
+    1D alpha-beta filter estimating position (x) and velocity (v). Avoids noisy
+    finite-difference D-term spikes in the PID and lets the estimate coast at constant
+    velocity between AI frames or during short occlusions.
     """
 
     def __init__(
@@ -177,7 +175,7 @@ def extract_dual_zone_hist(
     frame: np.ndarray, bbox: Tuple[int, int, int, int]
 ) -> Optional[Tuple[np.ndarray, Optional[np.ndarray]]]:
     """
-    Extracts normalized Dual-Zone HSV histograms:
+    Extracts normalized two-zone HSV histograms:
       - Upper zone (torso): 20%..55% of box height
       - Lower zone (pants/legs): 56%..90% of box height (optional if clipped/short)
     """
@@ -237,9 +235,9 @@ def make_person_thumbnail(frame: np.ndarray, bbox: Tuple[int, int, int, int]) ->
 
 class OperatorDatabase:
     """
-    Persistent 360° Operator Visual Re-ID database stored atomically in `operators.json`.
-    Each operator holds up to 10 multi-angle Dual-Zone HSV views (upper + lower clothing)
-    and up to 3 compact JPEG thumbnails, plus a persistent `whitelist_only` switch.
+    Operator Re-ID database stored in `operators.json` (written atomically).
+    Each operator has up to 10 two-zone HSV views (upper + lower clothing) from different
+    angles and up to 3 JPEG thumbnails, plus a persistent `whitelist_only` switch.
     """
 
     MAX_VIEWS = 10
@@ -434,10 +432,8 @@ class OperatorDatabase:
 
 class CameraStream:
     """
-    Auto-detecting camera source:
-      1. Picamera2 (Waveshare OV5647 CSI camera on Raspberry Pi 4)
-      2. OpenCV VideoCapture (V4L2 / USB camera fallback)
-      3. Synthetic Demo Mode (when no physical camera is connected yet)
+    Camera source, tried in order: Picamera2 (OV5647 CSI), OpenCV VideoCapture (V4L2 / USB),
+    synthetic demo mode (no camera connected).
     """
 
     def __init__(self, config: CartConfig = CONFIG) -> None:
@@ -447,7 +443,7 @@ class CameraStream:
         self._cap: Optional[cv2.VideoCapture] = None
         self._demo_start_time = time.monotonic()
 
-        # Interactive demo target state (can follow auto-figure-8 or manual web override)
+        # Demo target state (auto figure-8 or manual web override)
         self.demo_auto_motion: bool = True
         self.demo_target_x_norm: float = 0.5   # 0.0 (left) .. 1.0 (right)
         self.demo_target_dist_m: float = 1.65  # 0.8m .. 2.8m
@@ -456,7 +452,7 @@ class CameraStream:
         self._init_hardware()
 
     def _init_hardware(self) -> None:
-        # 1. Try Picamera2 (Waveshare OV5647 CSI Camera)
+        # Try Picamera2 (OV5647 CSI)
         try:
             from picamera2 import Picamera2
 
@@ -479,7 +475,7 @@ class CameraStream:
         except Exception as exc:
             logger.debug("Picamera2 init skipped: %s", exc)
 
-        # 2. Try OpenCV VideoCapture
+        # Try OpenCV VideoCapture
         try:
             for dev_idx in (0, 1):
                 if not os.path.exists(f"/dev/video{dev_idx}"):
@@ -500,7 +496,7 @@ class CameraStream:
         except Exception as exc:
             logger.debug("OpenCV VideoCapture init skipped: %s", exc)
 
-        # 3. Fallback to Synthetic Demo Mode
+        # Fall back to synthetic demo mode
         self.source_type = "DEMO_SIMULATOR"
         logger.info(
             "No physical camera connected — running in interactive DEMO_SIMULATOR mode (640x480 @ 30 FPS)."
@@ -667,14 +663,11 @@ class CameraStream:
 
 class PersonTracker:
     """
-    Asynchronous AI Person Detector & Target Tracker for Raspberry Pi 4 (ARM Cortex-A72):
-      - Priority 1: Exported YOLOv8n NCNN model (`models/yolov8n_ncnn_model`)
-      - Priority 2: PyTorch YOLOv8n (`models/yolov8n.pt`, class 0 = person)
-      - Priority 3: Demo-AI (Synthetic target fallback when running headless/demo)
-    Includes:
-      - 1D Alpha-Beta filtering on `cx` and `box_height`
-      - 360° Dual-Zone HSV Re-ID Operator Scanner + Whitelist (`operators.json`)
-      - Smart Thermal Guard with SLEEP_IDLE / ECO_IDLE / THERMAL_ECO / THERMAL_PROTECT
+    Runs person detection on a background thread and tracks the operator.
+    Detector priority: exported YOLOv8n NCNN model (`models/yolov8n_ncnn_model`), then PyTorch
+    YOLOv8n (`models/yolov8n.pt`, class 0 = person), then a synthetic demo target.
+    Also filters cx / box_height, matches operators by HSV histogram and throttles inference
+    by CPU temperature (SLEEP_IDLE / ECO_IDLE / THERMAL_ECO / THERMAL_PROTECT).
     """
 
     def __init__(
@@ -711,7 +704,7 @@ class PersonTracker:
         self._last_seen_time: Optional[float] = None
         self._raw_visible: bool = False
 
-        # Manual one-click Dual-Zone HSV lock + matched operator metadata
+        # One-click manual HSV lock + matched operator metadata
         self._target_color_pair: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None
         self._last_dual_pair: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None
         self._last_raw_bbox: Optional[Tuple[int, int, int, int]] = None
@@ -722,7 +715,7 @@ class PersonTracker:
         self._last_op_name: str = ""
         self._last_op_thumb: str = ""
 
-        # 360° Operator Scan state (4.5s, up to 10 views, 3 thumbnails)
+        # Operator scan state (4.5 s, up to 10 views, 3 thumbnails)
         self._scan_active: bool = False
         self._scan_name: str = ""
         self._scan_start_time: float = 0.0
@@ -734,7 +727,7 @@ class PersonTracker:
         self._scan_box_heights: List[int] = []
         self._scan_message: str = ""
 
-        # Smart Thermal Guard & Eco/Sleep Pacing
+        # Thermal throttling and eco/sleep pacing
         self._operating_mode: str = "STOP"
         self._stream_active: bool = False
         self.cpu_temp_c: float = read_cpu_temperature_c()
@@ -743,7 +736,7 @@ class PersonTracker:
         self.thermal_state: str = "SLEEP_IDLE"
         self._last_temp_check: float = 0.0
 
-        # Background daemon inference thread with 1-slot latest-frame buffer
+        # Background inference thread; holds only the latest frame
         self._lock = threading.Lock()
         self._frame_event = threading.Event()
         self._wake_event = threading.Event()
@@ -866,7 +859,7 @@ class PersonTracker:
         return pair[0] if pair is not None else None
 
     def set_target_color_lock(self, enabled: bool) -> bool:
-        """Locks or unlocks operator clothing Dual-Zone HSV Re-ID profile on-demand."""
+        """Locks or unlocks the clothing HSV profile on demand."""
         with self._lock:
             if not enabled:
                 self._target_color_pair = None
@@ -890,7 +883,7 @@ class PersonTracker:
         with self._lock:
             return self._target_color_pair is not None
 
-    # --- 360° Operator Scanner API ---
+    # --- Operator scanner API ---
     def start_operator_scan(
         self,
         name: str,
@@ -1110,7 +1103,7 @@ class PersonTracker:
                             matched_op = op_info
                             if target_pair is None:
                                 sim = op_sim
-                                # Additive preference bonus so a registered operator reliably beats bystanders
+                                # Additive bonus so a registered operator wins over bystanders
                                 score = score + 0.35 + op_sim * 0.45
                         elif whitelist_enforced:
                             return None
@@ -1118,7 +1111,7 @@ class PersonTracker:
                     return None
             return score, cand_pair, sim, matched_op
 
-        # 1. Run YOLOv8n (NCNN or PyTorch) on real camera frames
+        # YOLOv8n (NCNN or PyTorch) on real camera frames
         if self._yolo_model is not None and demo_bbox is None:
             try:
                 results = self._yolo_model.predict(
@@ -1158,7 +1151,7 @@ class PersonTracker:
             except Exception as exc:
                 logger.debug("YOLOv8n inference error: %s", exc)
 
-        # 2. Synthetic Demo BBox fallback
+        # Synthetic demo bbox fallback
         if raw_bbox is None and demo_bbox is not None:
             ev = _evaluate_candidate(demo_bbox, 0.94)
             if ev is not None:
@@ -1311,7 +1304,7 @@ class PersonTracker:
                 best_op=best_op,
             )
 
-            # Dynamic Thermal Guard & Eco Pacing on real camera frames (interruptible on mode/scan/stop)
+            # Thermal throttling and eco pacing on real camera frames (interruptible on mode/scan/stop)
             if demo_bbox is None and self._yolo_model is not None:
                 _, _, target_ai_fps = self.get_thermal_status()
                 if target_ai_fps > 0.0:
@@ -1500,18 +1493,15 @@ def draw_hud_overlay(
     cfg: CartConfig = CONFIG,
 ) -> np.ndarray:
     """
-    Minimalist HUD overlay matching the Nov 30 Web UI:
-      - Vertical deadband guide lines & center crosshair
-      - Left/right vertical edge thrust bars
-      - Ghost trajectory arc when moving
-      - Target bounding box, corner accents, distance vector & safety badges
-    (Top/bottom telemetry pills and STOP stamp are rendered cleanly in HTML/CSS.)
+    Draws the video HUD: deadband guides and crosshair, left/right thrust bars, trajectory
+    arc, target box with distance and safety badges. Telemetry pills and the STOP stamp are
+    rendered in HTML/CSS, not here.
     """
     out = frame.copy()
     h, w = out.shape[:2]
     center_x, center_y = w // 2, h // 2
 
-    # 1. Center Reference Crosshair & Deadband Vertical Guides
+    # Crosshair and deadband guides
     db = cfg.steer_deadband_px
     cv2.line(out, (center_x - db, 42), (center_x - db, h - 42), (80, 80, 80), 1, cv2.LINE_AA)
     cv2.line(out, (center_x + db, 42), (center_x + db, h - 42), (80, 80, 80), 1, cv2.LINE_AA)
@@ -1519,7 +1509,7 @@ def draw_hud_overlay(
         out, (center_x, center_y), (170, 170, 170), cv2.MARKER_CROSS, 16, 1, cv2.LINE_AA
     )
 
-    # 2. Ghost Trajectory Arc
+    # Trajectory arc
     net_fwd = max(0.0, float(left_pwm + right_pwm) * 0.5)
     diff_steer = float(left_pwm - right_pwm) * 0.5
     if abs(left_pwm) > 0 or abs(right_pwm) > 0:
@@ -1538,7 +1528,7 @@ def draw_hud_overlay(
         cv2.polylines(out, [pts_arr], False, arc_color, 2, cv2.LINE_AA)
         cv2.circle(out, arc_pts[-1], 4, arc_color, -1, cv2.LINE_AA)
 
-    # 3. Left & Right Edge Vertical Thrust Bars (clean dark tracks matching screenshots)
+    # Left/right thrust bars
     bar_h_max = 148
     bar_bottom = h - 42
     for bx, pwm_val in ((8, left_pwm), (w - 18, right_pwm)):
@@ -1548,7 +1538,7 @@ def draw_hud_overlay(
             b_color = (80, 225, 115) if pwm_val >= 0 else (75, 145, 255)
             cv2.rectangle(out, (bx + 1, bar_bottom - fill_h), (bx + 9, bar_bottom), b_color, -1)
 
-    # 4. Target Person Bounding Box, Distance Vector & Safety Badges
+    # Target box, distance and safety badges
     if det.detected or (det.occluded and det.box_height > 20):
         x1, y1, x2, y2 = det.bbox
         if det.occluded and not det.detected:

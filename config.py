@@ -1,15 +1,11 @@
 """
-Centralized configuration for the Target Tracking Assistant Cart (Master — Raspberry Pi 4).
-Hardware profile:
-  - Master: Raspberry Pi 4 (Debian 64-bit, Python 3.13)
-  - Camera: Waveshare OV5647 CSI (60.6° FOV, non-fisheye), 640x480 @ 30 FPS
-  - Slave:  ESP32 DevKit V1 (30-pin) over USB UART (/dev/ttyUSB0 @ 115200 baud)
-  - Drive:  4WD Differential drive, 4x JGY-370 12V 160 RPM worm gear motors + 2x L298N (2 kHz PWM)
-  - Safety: 360° Ultrasonic array: D1 Front (US-025A), D2 Rear (HC-SR04), D3 Left, D4 Right
+Configuration for the Target Tracking Assistant Cart (Raspberry Pi 4 master).
+Hardware: Waveshare OV5647 CSI camera (640x480 @ 30 FPS), ESP32 DevKit V1 over USB UART
+(/dev/ttyUSB0 @ 115200 baud), 4WD drive with 4x JGY-370 12V 160 RPM worm gear motors on
+2x L298N (2 kHz PWM), four HC-SR04 sensors (D1 Front, D2 Rear, D3 Left, D4 Right).
 
-All 31 tunable settings are persisted to `settings.json` (see
-`CartConfig.load_from_json()` / `CartConfig.save_to_json()` / `CartConfig.reset_to_defaults()`)
-and auto-loaded at start-up.
+The 31 tunable settings are persisted to `settings.json` and loaded at start-up
+(see `CartConfig.load_from_json()`, `save_to_json()`, `reset_to_defaults()`).
 """
 
 import json
@@ -46,9 +42,9 @@ class CartConfig:
     yolo_conf_threshold: float = 0.42
     yolo_imgsz: int = 320  # Fast inference resolution on Raspberry Pi 4 CPU
     torch_num_threads: int = 2  # Cap PyTorch/OpenMP CPU threads to prevent thermal runaway
-    min_color_similarity: float = 0.35  # Dual-Zone HSV Re-ID match threshold
+    min_color_similarity: float = 0.35  # Two-zone HSV Re-ID match threshold
 
-    # --- Smart Thermal Guard & Eco Pacing (Raspberry Pi 4) ---
+    # --- Thermal throttling & eco pacing (Raspberry Pi 4) ---
     thermal_warn_c: float = 70.0        # Enter THERMAL_ECO above 70°C
     thermal_protect_c: float = 78.0     # Enter THERMAL_PROTECT above 78°C
     ai_max_fps_normal: float = 12.0     # Max YOLO inference rate below 70°C (Alpha-Beta fills 30 FPS)
@@ -69,7 +65,7 @@ class CartConfig:
     # Empirical optical constant K for OV5647 (60.6° FOV) at 640x480:
     # distance_m = distance_calib_k / box_height_px
     #   box_height = 350 px -> 1.00 m (minimum follow distance)
-    #   box_height = 280 px -> 1.25 m (optimal target setpoint)
+    #   box_height = 280 px -> 1.25 m (target setpoint)
     #   box_height = 233 px -> 1.50 m (outer follow threshold)
     distance_calib_k: float = 350.0
     target_distance_min_m: float = 1.00
@@ -86,16 +82,16 @@ class CartConfig:
     steer_ki: float = 0.015
     steer_kd: float = 0.085
     steer_deadband_px: int = 18         # Avoid worm-gear hunting when person is centered
-    steer_max_pwm: int = 255            # Full 100% differential steering torque for 4WD skid-steer
+    steer_max_pwm: int = 255            # Maximum differential steering PWM for 4WD skid-steer
 
     # --- Linear PID (Speed by box_height error: target_box_height - box_height) ---
     speed_kp: float = 1.50
     speed_ki: float = 0.020
     speed_kd: float = 0.140
-    speed_max_forward_pwm: int = 255    # Full 100% AI drive power (tunable live in Web UI)
+    speed_max_forward_pwm: int = 255    # Maximum AI forward PWM (tunable live in Web UI)
     speed_max_reverse_pwm: int = 0      # Disable blind auto-reverse by default
 
-    # Smooth acceleration / deceleration limits on RPi side (PWM units per control tick @ 30Hz)
+    # Acceleration / deceleration limits on RPi side (PWM units per control tick @ 30Hz)
     soft_ramp_accel_step: float = 20.0
     soft_ramp_decel_step: float = 28.0
     # Short occlusion window: keep the previous motion vector (decaying) while the person is
@@ -109,7 +105,7 @@ class CartConfig:
     corner_pass_max_s: float = 1.8      # Max straight-ahead time to clear corner wall before pivoting
     corner_pass_pwm: int = 200          # Forward PWM while passing wall corner (4WD load)
     search_pivot_max_s: float = 3.8     # Max 180° tank-turn search duration before safe stop
-    search_pivot_pwm: int = 255         # Full 100% tank-turn angular PWM during 180° search
+    search_pivot_pwm: int = 255         # Tank-turn PWM during the 180° search
 
     # --- Motor PWM & Calibration Limits ---
     max_pwm: int = 255
@@ -125,9 +121,9 @@ class CartConfig:
     uart_tx_rate_hz: int = 25           # Send <CMD,L,R[,1]> every 40 ms (well inside 400ms watchdog)
     uart_rx_timeout_s: float = 0.60     # RPi-side stale ESP32 telemetry timeout
 
-    # --- Ultrasonic 360° Safety Thresholds (D1 Front US-025A, D2 Rear, D3 Left, D4 Right) ---
+    # --- Ultrasonic safety thresholds (D1 Front, D2 Rear, D3 Left, D4 Right) ---
     obstacle_stop_cm: int = 35          # Hard stop forward (D1 < 35) & reverse (D2 < 35)
-    obstacle_slow_cm: int = 75          # Proportional forward speed reduction (35..75 cm)
+    obstacle_slow_cm: int = 75          # Forward speed reduced proportionally between obstacle_stop_cm and this (35..75 cm)
     side_nudge_cm: int = 40             # Gentle steering assist away from side walls (D3/D4)
 
     # --- Web UI Server ---

@@ -1,13 +1,12 @@
 /**
- * ============================================================================
- * Target Tracking Assistant Cart — ESP32 Low-Level Slave Firmware (360° Safety)
- * ============================================================================
+ * Target Tracking Assistant Cart: ESP32 low-level slave firmware.
+ *
  * Hardware:
  *   - MCU: ESP32 DevKit V1 (30-pin)
- *   - Motor Drivers: 2x L298N (ZX-040), 1 driver per side (2 channels paired per board)
- *   - Motors: 4x JGY-370 12V 160 RPM Worm Gear Motors (4WD Differential Drive)
- *   - Safety Sensors (360°): 1x US-025A (Front D1, 3.3V) + 3x HC-SR04 (Rear D2, Left D3, Right D4)
- *   - Link to Master (Raspberry Pi 4): USB UART @ 115200 baud (/dev/ttyUSB0)
+ *   - Motor drivers: 2x L298N (ZX-040), one per side
+ *   - Motors: 4x JGY-370 12V 160 RPM worm gear motors (4WD differential drive)
+ *   - Sensors: 4x HC-SR04 (Front D1, Rear D2, Left D3, Right D4)
+ *   - Link to Raspberry Pi 4: USB UART @ 115200 baud (/dev/ttyUSB0)
  *
  * Protocol:
  *   - RX from RPi: <CMD,L_PWM,R_PWM>\n   or  <CMD,L_PWM,R_PWM,1>\n (bench sensor bypass)
@@ -15,23 +14,18 @@
  *     where D1=Front(cm), D2=Rear(cm), D3=Left(cm), D4=Right(cm),
  *     STATE = OK | OBSTACLE | WATCHDOG | STOP | SENSOR_ERR | BYPASS
  *
- * Key Features:
- *   - 2 kHz Hardware PWM (optimal switching frequency for bipolar L298N H-bridges)
- *   - Slew-Rate Limiter (smooth acceleration & braking for worm gearboxes)
- *   - Dual-Direction Obstacle Interlock: D1 < 35 cm blocks forward, D2 < 35 cm blocks reverse
- *   - 400 ms Command Watchdog (auto-stops & clears bypass if RPi disconnects or hangs)
- *   - Compatible with both ESP32 Arduino Core v2.x and v3.x
- * ============================================================================
+ * Behaviour:
+ *   - Slew-rate limiter on the motor outputs (gentle ramp for the worm gearboxes)
+ *   - Obstacle interlock: D1 < 35 cm blocks forward, D2 < 35 cm blocks reverse
+ *   - 400 ms command watchdog: stops motors and clears bypass if the RPi goes silent
+ *   - Builds on ESP32 Arduino Core v2.x and v3.x
  */
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <driver/gpio.h>
 
-// ============================================================================
-// 1. SAFE PINOUT CONFIGURATION (ESP32 DevKit V1 30-Pin)
-//    Avoids strapping pins (GPIO 0, 2, 5, 12, 15) & UART0 (GPIO 1, 3)
-// ============================================================================
+// Pinout (ESP32 DevKit V1, 30-pin). Avoids strapping pins (GPIO 0, 2, 5, 12, 15) and UART0 (GPIO 1, 3).
 
 // Left Side Motor Driver (L298N #1: Front-Left on OUT1/2, Rear-Left on OUT3/4)
 constexpr uint8_t PIN_L_RPWM = 25;  // Forward PWM -> IN1 + IN3 (jumpered together)
@@ -43,29 +37,28 @@ constexpr uint8_t PIN_R_RPWM = 32;  // Forward PWM -> IN1 + IN3 (jumpered togeth
 constexpr uint8_t PIN_R_LPWM = 33;  // Reverse PWM -> IN2 + IN4 (jumpered together)
 constexpr uint8_t PIN_R_EN   = 13;  // Enable -> ENA + ENB (remove stock jumpers, tie together)
 
-// 4x 360° Ultrasonic Sensors:
-//   0 = Front (D1 · US-025A, 3.3V direct)
-//   1 = Rear  (D2 · HC-SR04, 5V + 1k/2k divider on ECHO -> 3.3V)
-//   2 = Left  (D3 · HC-SR04, 5V + 1k/2k divider on ECHO -> 3.3V)
-//   3 = Right (D4 · HC-SR04, 5V + 1k/2k divider on ECHO -> 3.3V)
+// Ultrasonic sensors, all HC-SR04 powered from 5 V. ESP32 inputs are not 5 V tolerant,
+// so each ECHO needs a resistor divider (e.g. 1k in series + 2k to GND) down to ~3.3 V.
+//   0 = Front (D1)
+//   1 = Rear  (D2)
+//   2 = Left  (D3)
+//   3 = Right (D4)
 constexpr uint8_t NUM_SENSORS = 4;
 
 constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 18, 19, 17};
 constexpr uint8_t ECHO_PINS[NUM_SENSORS] = {34, 36, 39, 35}; // Input-only GPIOs
 
-// ============================================================================
-// 2. CONTROL, PWM & SAFETY CONSTANTS
-// ============================================================================
+// Control, PWM and safety constants
 constexpr uint32_t SERIAL_BAUD        = 115200;
-constexpr uint32_t PWM_FREQ_HZ        = 2000;  // 2 kHz optimal PWM for bipolar L298N (prevents overheating)
+constexpr uint32_t PWM_FREQ_HZ        = 2000;  // 2 kHz PWM; keeps L298N switching losses (heating) low
 constexpr uint8_t  PWM_RESOLUTION     = 8;     // 8-bit: 0..255
 constexpr int16_t  MAX_PWM            = 255;
 constexpr int16_t  MIN_STARTING_PWM   = 35;    // Deadzone threshold for 4x JGY-370 via L298N (~2V drop)
 
-// Slew Rate Limiter (smooth ramp for 5-10 kg load + worm gearbox protection)
+// Slew-rate limiter (ramp for the 5-10 kg load, protects the worm gearboxes)
 constexpr uint32_t CONTROL_LOOP_MS    = 10;    // 100 Hz internal motor update loop
 constexpr float    SLEW_ACCEL_PER_STEP = 6.0f; // ~600 PWM/sec (~0.42s from 0 to 255)
-constexpr float    SLEW_DECEL_PER_STEP = 10.0f;// ~1000 PWM/sec (~0.25s smooth stop)
+constexpr float    SLEW_DECEL_PER_STEP = 10.0f;// ~1000 PWM/sec (~0.25 s stop)
 constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/watchdog
 
 // Hardware motor polarity inversion (applied AFTER front/rear obstacle interlock!).
@@ -75,7 +68,7 @@ constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/wat
 constexpr bool INVERT_LEFT_MOTOR  = true;
 constexpr bool INVERT_RIGHT_MOTOR = true;
 
-// Safety & Timing Thresholds
+// Safety and timing thresholds
 constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward (D1 <= 35) & reverse (D2 <= 35)
 constexpr uint16_t OBSTACLE_RELEASE_CM = 42;   // Hysteresis release threshold (+7 cm anti-bounce)
 constexpr uint16_t OBSTACLE_CONFIRM_MARGIN_CM = 6; // Confirm leg hit if 25ms re-ping <= 41 cm
@@ -95,9 +88,7 @@ constexpr uint8_t CH_L_LPWM = 1;
 constexpr uint8_t CH_R_RPWM = 2;
 constexpr uint8_t CH_R_LPWM = 3;
 
-// ============================================================================
-// 3. GLOBAL STATE VARIABLES
-// ============================================================================
+// Global state
 int16_t  targetLeftPWM     = 0;
 int16_t  targetRightPWM    = 0;
 float    currentLeftPWM    = 0.0f;
@@ -128,9 +119,7 @@ char     rxBuf[48];
 uint8_t  rxIdx             = 0;
 bool     rxInFrame         = false;
 
-// ============================================================================
-// 4. HARDWARE PWM ABSTRACTION (Supports ESP32 Core 2.x and 3.x)
-// ============================================================================
+// PWM setup (LEDC API differs between ESP32 Core 2.x and 3.x)
 void setupPWM() {
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
   ledcAttach(PIN_L_RPWM, PWM_FREQ_HZ, PWM_RESOLUTION);
@@ -160,9 +149,7 @@ void writePWMChannel(uint8_t pin, uint8_t channel, uint8_t duty) {
 #endif
 }
 
-// ============================================================================
-// 5. MOTOR DRIVER CONTROL & SLEW RATE LIMITER
-// ============================================================================
+// Motor driver control and slew-rate limiter
 void setDriversEnabled(bool enabled) {
   digitalWrite(PIN_L_EN, enabled ? HIGH : LOW);
   digitalWrite(PIN_R_EN, enabled ? HIGH : LOW);
@@ -213,7 +200,7 @@ float slewStep(float currentVal, float targetVal, bool emergencyBrake) {
 void updateMotors() {
   uint32_t now = millis();
 
-  // 1. Check Watchdog (400 ms timeout) — stays tripped until first valid RPi command arrives
+  // Watchdog (400 ms): stays tripped until the first valid RPi command arrives
   if (!hasReceivedCmd || (now - lastCmdTimeMs > WATCHDOG_TIMEOUT_MS)) {
     watchdogTripped = true;
     sensorBypass    = false;
@@ -223,7 +210,7 @@ void updateMotors() {
     watchdogTripped = false;
   }
 
-  // 2. Check 360° Front (D1 = index 0) & Rear (D2 = index 1) Safety Interlocks with hysteresis
+  // Front (D1 = index 0) and rear (D2 = index 1) interlocks, with hysteresis
   if (distancesCm[0] <= OBSTACLE_STOP_CM) {
     frontLatched = true;
   } else if (distancesCm[0] >= OBSTACLE_RELEASE_CM) {
@@ -270,7 +257,6 @@ void updateMotors() {
 
   bool emergencyRamp = watchdogTripped || obstacleBlocked || sensorFault;
 
-  // 3. Apply Slew-Rate Limiting
   currentLeftPWM  = slewStep(currentLeftPWM,  static_cast<float>(effectiveLeftTarget),  emergencyRamp);
   currentRightPWM = slewStep(currentRightPWM, static_cast<float>(effectiveRightTarget), emergencyRamp);
 
@@ -283,9 +269,7 @@ void updateMotors() {
   applySingleMotorPWM(outR, INVERT_RIGHT_MOTOR, PIN_R_RPWM, CH_R_RPWM, PIN_R_LPWM, CH_R_LPWM);
 }
 
-// ============================================================================
-// 6. ULTRASONIC SENSORS (4x 360° Non-Blocking Interrupt Sequencer)
-// ============================================================================
+// Ultrasonic sensors: one sensor is triggered at a time, ECHO timing is done in GPIO interrupts
 portMUX_TYPE      echoMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t echoRiseUs[NUM_SENSORS]     = {0, 0, 0, 0};
 volatile uint32_t echoDurationUs[NUM_SENSORS] = {0, 0, 0, 0};
@@ -344,7 +328,7 @@ void updateNextSensor() {
     }
   }
 
-  // Anti-spike filter with 25 ms priority re-ping & ±6 cm confirmation margin for soft legs/clothing
+  // Anti-spike filter: a close reading is re-pinged after 25 ms and must repeat within +6 cm (soft legs/clothing give weak echoes)
   if (gotRise && (rawCm <= OBSTACLE_STOP_CM || (confirmHits[currentSensorIdx] == 1 && rawCm <= OBSTACLE_STOP_CM + OBSTACLE_CONFIRM_MARGIN_CM))) {
     if (confirmHits[currentSensorIdx] == 0) {
       confirmHits[currentSensorIdx] = 1;
@@ -362,7 +346,7 @@ void updateNextSensor() {
     confirmHits[currentSensorIdx] = 0;
     priorityRePing = false;
     if (gotRise) {
-      // Fast asymmetric EMA: react rapidly (90%) to approaching obstacle, release smoothly (50%)
+      // Asymmetric EMA: weight 90% on new value when an obstacle approaches, 50% when it moves away
       if (rawCm < distancesCm[currentSensorIdx]) {
         distancesCm[currentSensorIdx] = static_cast<uint16_t>(
           (rawCm * 9 + distancesCm[currentSensorIdx] * 1) / 10
@@ -393,11 +377,9 @@ void updateNextSensor() {
   digitalWrite(TRIG_PINS[currentSensorIdx], LOW);
 }
 
-// ============================================================================
-// 7. ZERO-ALLOCATION UART PROTOCOL PARSER & TELEMETRY SENDER
-//    Command:   <CMD,L_PWM,R_PWM>\n  or  <CMD,L_PWM,R_PWM,1>\n (bypass)
-//    Telemetry: <STAT,D1,D2,D3,D4,STATE>\n
-// ============================================================================
+// UART protocol parser and telemetry sender
+//   Command:   <CMD,L_PWM,R_PWM>\n  or  <CMD,L_PWM,R_PWM,1>\n (bypass)
+//   Telemetry: <STAT,D1,D2,D3,D4,STATE>\n
 void parseCommandFrame(const char* frame) {
   if (strncmp(frame, "CMD,", 4) != 0) {
     return;
@@ -485,9 +467,7 @@ void sendTelemetry() {
                 stateStr);
 }
 
-// ============================================================================
-// 8. ARDUINO SETUP & MAIN LOOP
-// ============================================================================
+// Setup and main loop
 void setup() {
   // Disable unused Wi-Fi & Bluetooth radios to save ~100 mA on Raspberry Pi 4's 1.1A USB rail
   WiFi.mode(WIFI_OFF);

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-Target Tracking Assistant Cart — Raspberry Pi 4 control loop & Flask Web UI
-Runs on Raspberry Pi 4 (Debian 64-bit, Python 3.13) on port 5000.
+Target Tracking Assistant Cart: Raspberry Pi 4 control loop and Flask web UI (port 5000).
 """
 
 import atexit
@@ -26,13 +25,13 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-# Suppress 10-70 Hz HTTP access log spam from Werkzeug to protect microSD card & CPU
+# Silence Werkzeug access logs (10-70 requests/s would wear the microSD card and cost CPU)
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 logger = logging.getLogger("RobotCartMaster")
 
 
 class RingLogHandler(logging.Handler):
-    """Lightweight in-memory circular buffer (RAM-only, 0 SD writes) for Web UI diagnostics."""
+    """In-memory ring buffer of log lines for the web UI (nothing is written to the SD card)."""
 
     def __init__(self, maxlen: int = 120) -> None:
         super().__init__(level=logging.INFO)
@@ -84,16 +83,15 @@ def _csrf_same_origin_guard():
 
 class RobotCartSupervisor:
     """
-    Coordinates the 30 FPS Vision + AI Tracking loop, 360° Re-ID Operator Scanner,
-    Dual PID + Corridor Navigation (PASS_CORNER / SEARCH_PIVOT 180°),
-    Manual Override Joystick/D-Pad, and Bidirectional UART communication with ESP32.
+    Runs the 30 FPS loop: camera/YOLO tracking, operator scanner, PID control (AUTO),
+    manual joystick/D-pad control, and the UART link to the ESP32.
     """
 
     def __init__(self) -> None:
         self.cfg = CONFIG
         self._lock = threading.Lock()
 
-        # Operating mode: safe initial state "STOP" until operator selects AUTO or MANUAL
+        # Operating mode: starts in STOP until the operator selects AUTO or MANUAL
         self.mode: str = "STOP"
 
         # Hardware & AI subsystems
@@ -106,7 +104,7 @@ class RobotCartSupervisor:
         self.tracker.set_operating_mode("STOP")
         self.tracker.set_stream_active(False)
 
-        # Manual control state & anti-bounce obstacle hysteresis latches
+        # Manual control state and obstacle hysteresis latches
         self._manual_left_pwm: int = 0
         self._manual_right_pwm: int = 0
         self._manual_last_cmd_time: float = 0.0
@@ -466,7 +464,7 @@ class RobotCartSupervisor:
             frame, demo_bbox = self.camera.read_frame()
             det = self.tracker.detect(frame, demo_bbox=demo_bbox)
 
-            # 360° sensors: (D1 Front, D2 Rear, D3 Left, D4 Right)
+            # Sensors: (D1 Front, D2 Rear, D3 Left, D4 Right)
             sensors_cm = self.uart.get_sensors_tuple()
             d1_front, d2_rear, _, _ = sensors_cm
             bypass = self.uart.is_sensor_bypass()
@@ -507,11 +505,11 @@ class RobotCartSupervisor:
                     l_pwm = self._manual_left_pwm
                     r_pwm = self._manual_right_pwm
 
-                    # 360° Front (D1) & Rear (D2) protection in MANUAL mode:
-                    #   - Hard stop <= obstacle_stop_cm with 8 cm release hysteresis + 0.35 s anti-bounce latch
-                    #     (prevents pulsing into soft-clothed legs when ultrasound jitters 32 <-> 38 cm)
+                    # Front (D1) / rear (D2) protection in MANUAL mode:
+                    #   - Hard stop <= obstacle_stop_cm, released with 8 cm hysteresis + 0.35 s latch
+                    #     (avoids pulsing into soft-clothed legs when the reading jitters 32 <-> 38 cm)
                     #   - Proportional slowdown between obstacle_stop_cm and obstacle_slow_cm (35..75 cm)
-                    #     so the cart never slams into an obstacle from 100% speed
+                    #     so the cart does not hit an obstacle at full speed
                     blocked_reason = ""
                     slow_reason = ""
                     if not bypass:
