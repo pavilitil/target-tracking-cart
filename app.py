@@ -121,6 +121,13 @@ class RobotCartSupervisor:
         self._manual_rear_block_until: float = 0.0
         self._prev_manual_blocked: bool = False
 
+        # Interactive turn-threshold calibration (ramps in-place pivot PWM 80 -> 255)
+        self._turn_cal_active: bool = False
+        self._turn_cal_pwm: int = 80
+        self._turn_cal_last_step_t: float = 0.0
+        self._turn_cal_message: str = ""
+        self._turn_cal_result_pwm: Optional[int] = None
+
         # Latest telemetry & lazy on-demand JPEG encoding state for MJPEG streaming
         self._latest_det = DetectionResult()
         self._left_pwm: int = 0
@@ -219,11 +226,66 @@ class RobotCartSupervisor:
             if normalized == "STOP":
                 self._left_pwm = 0
                 self._right_pwm = 0
+                self._turn_cal_active = False
                 self.uart.send_immediate_stop()
+            elif self._turn_cal_active:
+                self._turn_cal_active = False
 
         logger.info("Switched operating mode to: %s", normalized)
         self.tracker.set_operating_mode(normalized)
         return normalized
+
+    def start_turn_calibration(self) -> Dict[str, Any]:
+        with self._lock:
+            self._turn_cal_active = True
+            self._turn_cal_pwm = 80
+            self._turn_cal_last_step_t = time.monotonic()
+            self._turn_cal_result_pwm = None
+            self._turn_cal_message = "Пошук порогу розвороту: колеса на підлозі..."
+            self.mode = "MANUAL"
+        logger.info("Turn threshold calibration started (80 -> 255, step +10 / 0.4s)")
+        return {"ok": True, "turn_calibration": self._turn_calibration_snapshot()}
+
+    def confirm_turn_calibration(self, pwm_override: Optional[int] = None) -> Dict[str, Any]:
+        with self._lock:
+            pwm = int(pwm_override) if pwm_override is not None else int(self._turn_cal_pwm)
+            pwm = max(50, min(240, pwm))
+            self._turn_cal_active = False
+            self._turn_cal_result_pwm = pwm
+            self._turn_cal_message = f"Поріг розвороту збережено: turn_min_pwm = {pwm}"
+            self._left_pwm = 0
+            self._right_pwm = 0
+            self.mode = "STOP"
+            self.pid.update_gains(turn_min_pwm=pwm)
+            saved = self.cfg.save_to_json()
+            self.uart.send_immediate_stop()
+        logger.info("Turn threshold calibration saved: turn_min_pwm=%d (saved=%s)", pwm, saved)
+        return {
+            "ok": True,
+            "turn_min_pwm": pwm,
+            "saved": saved,
+            "message": f"Збережено turn_min_pwm = {pwm}",
+            "settings": self.cfg.settings_dict(),
+            "turn_calibration": self._turn_calibration_snapshot(),
+        }
+
+    def cancel_turn_calibration(self) -> Dict[str, Any]:
+        with self._lock:
+            self._turn_cal_active = False
+            self._turn_cal_message = "Калібрування скасовано"
+            self._left_pwm = 0
+            self._right_pwm = 0
+            self.mode = "STOP"
+            self.uart.send_immediate_stop()
+        return {"ok": True, "turn_calibration": self._turn_calibration_snapshot()}
+
+    def _turn_calibration_snapshot(self) -> Dict[str, Any]:
+        return {
+            "active": self._turn_cal_active,
+            "pwm": self._turn_cal_pwm,
+            "result_pwm": self._turn_cal_result_pwm,
+            "message": self._turn_cal_message,
+        }
 
     def set_sensor_bypass(self, enabled: bool) -> bool:
         active = self.uart.set_sensor_bypass(enabled)
@@ -406,6 +468,7 @@ class RobotCartSupervisor:
                     "whitelist_only": self.tracker.operator_db.whitelist_only,
                     "scan": self.tracker.get_scan_status(),
                 },
+                "turn_calibration": self._turn_calibration_snapshot(),
                 "demo": {
                     "is_demo_camera": self.camera.source_type == "DEMO_SIMULATOR",
                     "auto_motion": self.camera.demo_auto_motion,
@@ -508,7 +571,25 @@ class RobotCartSupervisor:
             urgent_stop_now = False
             with self._lock:
                 current_mode = self.mode
-                if current_mode == "AUTO":
+                if self._turn_cal_active:
+                    if (loop_start - self._turn_cal_last_step_t) >= 0.40:
+                        self._turn_cal_last_step_t = loop_start
+                        self._turn_cal_pwm += 10
+                        if self._turn_cal_pwm > 255:
+                            self._turn_cal_pwm = 255
+                            self._turn_cal_active = False
+                            self._turn_cal_message = "Досягнуто 255 без руху — перевірте живлення та підлогу"
+                            self.mode = "STOP"
+                    if self._turn_cal_active:
+                        l_pwm = self._turn_cal_pwm
+                        r_pwm = -self._turn_cal_pwm
+                        self.pid.status_reason = f"TURN_CAL ({self._turn_cal_pwm} PWM)"
+                    else:
+                        l_pwm = 0
+                        r_pwm = 0
+                        self.pid.status_reason = "TURN_CAL_DONE"
+                    metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": float(l_pwm)}
+                elif current_mode == "AUTO":
                     if not self.uart.is_simulation_mode() and self.camera.source_type == "DEMO_SIMULATOR":
                         l_pwm = 0
                         r_pwm = 0
@@ -832,7 +913,8 @@ def api_settings_reset():
         saved = supervisor.cfg.reset_to_defaults(save=True)
         supervisor.pid.sync_from_config()
     settings_now = supervisor.cfg.settings_dict()
-    logger.info("System settings reset to factory defaults (31 parameters).")
+    settings_now = supervisor.cfg.settings_dict()
+    logger.info("System settings reset to factory defaults (%d parameters).", len(settings_now))
     return jsonify({"ok": True, "saved": saved, "settings": settings_now, "pid_gains": settings_now})
 
 
@@ -873,6 +955,21 @@ def api_calibrate_distance():
             "pid_gains": settings_now,
         }
     )
+
+
+@app.route("/api/calibrate_turn/start", methods=["POST"])
+def api_calibrate_turn_start():
+    return jsonify(supervisor.start_turn_calibration())
+
+
+@app.route("/api/calibrate_turn/confirm", methods=["POST"])
+def api_calibrate_turn_confirm():
+    return jsonify(supervisor.confirm_turn_calibration())
+
+
+@app.route("/api/calibrate_turn/cancel", methods=["POST"])
+def api_calibrate_turn_cancel():
+    return jsonify(supervisor.cancel_turn_calibration())
 
 
 @app.route("/api/target_lock", methods=["POST"])

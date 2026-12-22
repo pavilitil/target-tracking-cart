@@ -358,6 +358,18 @@
             <button type="button" class="btn-outline" onclick="calibrateDistance125()">Калібрувати 1.25 м</button>
           </div>
 
+          <div class="bypass-box" id="turn-cal-box">
+            <div>
+              <div class="bypass-title">Калібрування порогу розвороту</div>
+              <div class="bypass-sub" id="turn-cal-status">Колеса на підлозі · PWM росте 80→255 кожні 0.4 с</div>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="btn-outline-sm" id="btn-turn-cal-start" onclick="startTurnCalibration()">Знайти поріг</button>
+              <button type="button" class="btn-primary-white hidden" id="btn-turn-cal-confirm" onclick="confirmTurnCalibration()">Рушив!</button>
+              <button type="button" class="btn-ghost-sm hidden" id="btn-turn-cal-cancel" onclick="cancelTurnCalibration()">Скасувати</button>
+            </div>
+          </div>
+
           <!-- Bench mode: ignore ultrasonic sensors -->
           <div class="bypass-box" id="bypass-box">
             <div>
@@ -394,13 +406,13 @@
               <div class="qt-item">
                 <div class="qt-row">
                   <span class="qt-label">Макс. потужність повороту</span>
-                  <span class="qt-val mono-small" id="qt-val-steer">100% (255)</span>
+                  <span class="qt-val mono-small" id="qt-val-steer">86% (220)</span>
                 </div>
-                <input type="range" class="qt-slider" id="qt-steer-max" min="60" max="255" step="5" value="255">
+                <input type="range" class="qt-slider" id="qt-steer-max" min="80" max="255" step="5" value="220">
                 <div class="qt-presets">
-                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_max_pwm', 153)">60%</button>
-                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_max_pwm', 204)">80%</button>
-                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_max_pwm', 255)">100%</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('turn_max_pwm', 160)">63%</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('turn_max_pwm', 220)">86%</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('turn_max_pwm', 255)">100%</button>
                 </div>
               </div>
 
@@ -448,13 +460,13 @@
               <div class="qt-item">
                 <div class="qt-row">
                   <span class="qt-label">Мертва зона повороту</span>
-                  <span class="qt-val mono-small" id="qt-val-db">18 px</span>
+                  <span class="qt-val mono-small" id="qt-val-db">3.0°</span>
                 </div>
-                <input type="range" class="qt-slider" id="qt-steer-db" min="4" max="60" step="2" value="18">
+                <input type="range" class="qt-slider" id="qt-steer-db" min="0.5" max="15" step="0.5" value="3.0">
                 <div class="qt-presets">
-                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_px', 12)">12 px</button>
-                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_px', 18)">18 px</button>
-                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_px', 32)">32 px</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_deg', 2)">2°</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_deg', 3)">3°</button>
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('steer_deadband_deg', 5)">5°</button>
                 </div>
               </div>
             </div>
@@ -554,14 +566,6 @@
                   <input type="number" step="0.01" min="0.05" max="0.50" data-key="follow_band_m" value="0.15">
                 </label>
                 <label class="field">
-                  <span>Мертва зона курсу (px)</span>
-                  <input type="number" step="1" min="4" max="60" data-key="steer_deadband_px" value="18">
-                </label>
-                <label class="field">
-                  <span>Макс. PWM повороту</span>
-                  <input type="number" step="1" min="50" max="255" data-key="steer_max_pwm" value="255">
-                </label>
-                <label class="field">
                   <span>Макс. PWM вперед</span>
                   <input type="number" step="1" min="60" max="255" data-key="speed_max_forward_pwm" value="255">
                 </label>
@@ -596,16 +600,32 @@
                 <input type="number" step="0.05" min="0" max="5" data-key="kd_lin" value="0.25">
               </label>
               <label class="field">
-                <span>Курс Kp</span>
-                <input type="number" step="0.01" min="0" max="10" data-key="steer_kp" value="1.60">
+                <span>Курс Kp (PWM/°)</span>
+                <input type="number" step="0.1" min="0.5" max="30" data-key="steer_kp_deg" value="4.5">
               </label>
               <label class="field">
-                <span>Курс Ki</span>
-                <input type="number" step="0.005" min="0" max="10" data-key="steer_ki" value="0.015">
+                <span>Мертва зона курсу (°)</span>
+                <input type="number" step="0.5" min="0.5" max="15" data-key="steer_deadband_deg" value="3.0">
               </label>
               <label class="field">
-                <span>Курс Kd</span>
-                <input type="number" step="0.005" min="0" max="10" data-key="steer_kd" value="0.085">
+                <span>Випередження (с)</span>
+                <input type="number" step="0.01" min="0" max="0.50" data-key="steer_lead_s" value="0.15">
+              </label>
+              <label class="field">
+                <span>Кривизна k_curve</span>
+                <input type="number" step="0.05" min="0.10" max="0.95" data-key="k_curve" value="0.60">
+              </label>
+              <label class="field">
+                <span>Поріг розвороту (°)</span>
+                <input type="number" step="1" min="5" max="45" data-key="pivot_threshold_deg" value="15">
+              </label>
+              <label class="field">
+                <span>Мін. PWM розвороту</span>
+                <input type="number" step="5" min="50" max="240" data-key="turn_min_pwm" value="150">
+              </label>
+              <label class="field">
+                <span>Макс. PWM розвороту</span>
+                <input type="number" step="5" min="80" max="255" data-key="turn_max_pwm" value="220">
               </label>
             </div>
           </details>

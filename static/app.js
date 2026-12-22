@@ -354,6 +354,57 @@ async function calibrateDistance125() {
   }
 }
 
+async function startTurnCalibration() {
+  if (!confirm("Поставте візок на рівну підлогу. Запустити пошук порогу розвороту (PWM 80→255)?")) return;
+  try {
+    const res = await apiPost("/api/calibrate_turn/start", {});
+    if (res.ok && res.turn_calibration) renderTurnCalibrationUI(res.turn_calibration);
+  } catch (err) {
+    console.error("Turn cal start error:", err);
+  }
+}
+
+async function confirmTurnCalibration() {
+  try {
+    const res = await apiPost("/api/calibrate_turn/confirm", {});
+    if (res.ok) {
+      if (res.settings) populateSettingsForm(res.settings);
+      if (res.turn_calibration) renderTurnCalibrationUI(res.turn_calibration);
+      showSettingsToast(res.message || `Збережено turn_min_pwm = ${res.turn_min_pwm}`);
+    }
+  } catch (err) {
+    console.error("Turn cal confirm error:", err);
+  }
+}
+
+async function cancelTurnCalibration() {
+  try {
+    const res = await apiPost("/api/calibrate_turn/cancel", {});
+    if (res.ok && res.turn_calibration) renderTurnCalibrationUI(res.turn_calibration);
+  } catch (err) {
+    console.error("Turn cal cancel error:", err);
+  }
+}
+
+function renderTurnCalibrationUI(tc) {
+  if (!tc) return;
+  const st = document.getElementById("turn-cal-status");
+  const bStart = document.getElementById("btn-turn-cal-start");
+  const bConfirm = document.getElementById("btn-turn-cal-confirm");
+  const bCancel = document.getElementById("btn-turn-cal-cancel");
+  if (tc.active) {
+    if (st) st.textContent = `Обертання: ${tc.pwm} PWM — натисніть «Рушив!», коли колеса зрушать`;
+    if (bStart) bStart.classList.add("hidden");
+    if (bConfirm) bConfirm.classList.remove("hidden");
+    if (bCancel) bCancel.classList.remove("hidden");
+  } else {
+    if (st) st.textContent = tc.message || "Колеса на підлозі · PWM росте 80→255 кожні 0.4 с";
+    if (bStart) bStart.classList.remove("hidden");
+    if (bConfirm) bConfirm.classList.add("hidden");
+    if (bCancel) bCancel.classList.add("hidden");
+  }
+}
+
 async function reconnectEsp32() {
   try {
     const res = await apiPost("/api/uart/reconnect", {});
@@ -615,9 +666,9 @@ function updateQuickTuneReadouts() {
     if (el) el.textContent = `${cm} см`;
   }
   if (dbEl) {
-    const px = Number(dbEl.value);
+    const deg = Number(dbEl.value);
     const el = document.getElementById("qt-val-db");
-    if (el) el.textContent = `${px} px`;
+    if (el) el.textContent = `${deg.toFixed(1)}°`;
   }
 }
 
@@ -630,10 +681,10 @@ function syncQuickTuneFromSettings(settings) {
     }
   };
   setVal("qt-speed-fwd", settings.speed_max_forward_pwm);
-  setVal("qt-steer-max", settings.steer_max_pwm);
+  setVal("qt-steer-max", settings.turn_max_pwm);
   setVal("qt-obs-stop", settings.obstacle_stop_cm);
   setVal("qt-obs-slow", settings.obstacle_slow_cm);
-  setVal("qt-steer-db", settings.steer_deadband_px);
+  setVal("qt-steer-db", settings.steer_deadband_deg);
   if (settings.follow_distance_m !== undefined) {
     const distM = Math.max(0.8, Math.min(2.5, Number(settings.follow_distance_m)));
     setVal("qt-follow-dist", (Math.round(distM * 20) / 20).toFixed(2));
@@ -669,15 +720,14 @@ function queueQuickSettingsPatch(patch) {
 function applyQuickSetting(key, val) {
   const idMap = {
     speed_max_forward_pwm: "qt-speed-fwd",
-    steer_max_pwm: "qt-steer-max",
+    turn_max_pwm: "qt-steer-max",
     obstacle_stop_cm: "qt-obs-stop",
     obstacle_slow_cm: "qt-obs-slow",
-    steer_deadband_px: "qt-steer-db",
+    steer_deadband_deg: "qt-steer-db",
   };
   const el = document.getElementById(idMap[key]);
   if (el) el.value = val;
   const patch = { [key]: val };
-  if (key === "steer_max_pwm") patch.search_pivot_pwm = val;
   updateQuickTuneReadouts();
   queueQuickSettingsPatch(patch);
 }
@@ -703,10 +753,10 @@ function initQuickTuneSliders() {
     });
   };
   bindNum("qt-speed-fwd", "speed_max_forward_pwm");
-  bindNum("qt-steer-max", "steer_max_pwm", (p, v) => { p.search_pivot_pwm = v; });
+  bindNum("qt-steer-max", "turn_max_pwm");
   bindNum("qt-obs-stop", "obstacle_stop_cm");
   bindNum("qt-obs-slow", "obstacle_slow_cm");
-  bindNum("qt-steer-db", "steer_deadband_px");
+  bindNum("qt-steer-db", "steer_deadband_deg");
 
   const distEl = document.getElementById("qt-follow-dist");
   if (distEl) {
@@ -881,8 +931,8 @@ function formatHeaderSubtitle(data) {
       : "Ручний режим — очікування";
   }
   if (reason.includes("PASS_CORNER")) return "Авто — обхід кута";
-  if (reason.includes("SEARCH_PIVOT")) return "Авто — розворот 180° (пошук)";
-  if (reason.includes("TURNING_TO_TARGET")) return "Авто — розворот на оператора";
+  if (reason.includes("SEARCH_PIVOT") || reason.includes("SEARCH_LOOK")) return "Авто — пошук оператора";
+  if (reason.includes("PIVOT_TO_TARGET") || reason.includes("TURNING_TO_TARGET")) return "Авто — розворот на оператора";
   if (reason.includes("OBSTACLE")) return "Авто — перешкода (стоп)";
   if (reason.includes("TARGET_DIST_OK")) return "Авто — утримання дистанції 1.0–1.5 м";
   if (reason.includes("FOLLOWING")) return "Авто — супровід оператора";
@@ -1025,6 +1075,7 @@ async function pollTelemetry() {
 
     syncWhitelistCheckboxes(Boolean(ops.whitelist_only), Number(ops.count || 0));
     if (ops.scan) renderScanStatus(ops.scan);
+    if (d.turn_calibration) renderTurnCalibrationUI(d.turn_calibration);
 
     // Sensors tab
     const radEsp = document.getElementById("radar-esp-badge");

@@ -83,12 +83,19 @@ class CartConfig:
     hold_band_far_px: int = 28
     hold_band_near_px: int = 65
 
-    # --- Angular PID (Steering by horizontal error cx - frame_width/2) ---
-    steer_kp: float = 1.60
-    steer_ki: float = 0.015
-    steer_kd: float = 0.085
-    steer_deadband_px: int = 18         # Avoid worm-gear hunting when person is centered
-    steer_max_pwm: int = 255            # Maximum differential steering PWM for 4WD skid-steer
+    # --- Proportional Bearing Steering & Curve Mixing ---
+    steer_kp_deg: float = 4.5           # Steering gain (PWM per degree of predicted bearing)
+    steer_deadband_deg: float = 3.0     # Bearing deadband around center (deg)
+    steer_lead_s: float = 0.15          # Lead time on bearing rate (s) to avoid overshoot
+    k_curve: float = 0.60               # Max angular/linear ratio while moving (inner >= 40%)
+    pivot_threshold_deg: float = 15.0   # Pivot in place when stationary and |e_pred| > this (deg)
+    turn_min_pwm: int = 150             # Breakaway PWM for 4WD in-place pivot
+    turn_max_pwm: int = 220             # Max PWM for 4WD in-place pivot
+    steer_kp: float = 1.60              # Legacy compat (not persisted)
+    steer_ki: float = 0.015             # Legacy compat (not persisted)
+    steer_kd: float = 0.085             # Legacy compat (not persisted)
+    steer_deadband_px: int = 18         # Legacy compat (not persisted)
+    steer_max_pwm: int = 255            # Legacy compat (not persisted)
 
     # --- Linear Speed Controller (Proportional + Derivative on distance in meters) ---
     kp_lin: float = 1.20                # Normalized speed gain per meter error
@@ -161,17 +168,19 @@ class CartConfig:
         "person_height_m": (1.40, 2.00),
         "follow_distance_m": (0.80, 2.50),
         "follow_band_m": (0.05, 0.50),
-        "steer_deadband_px": (4, 60),
-        "steer_max_pwm": (50, 255),
         "speed_max_forward_pwm": (60, 255),
         "min_effective_pwm": (15, 90),
         "motor_trim": (-0.25, 0.25),
-        # Group 4: Linear Speed & Steering Gains
+        # Group 4: Linear Speed & Proportional Bearing Steering
         "kp_lin": (0.0, 10.0),
         "kd_lin": (0.0, 5.0),
-        "steer_kp": (0.0, 10.0),
-        "steer_ki": (0.0, 10.0),
-        "steer_kd": (0.0, 10.0),
+        "steer_kp_deg": (0.5, 30.0),
+        "steer_deadband_deg": (0.5, 15.0),
+        "steer_lead_s": (0.0, 0.50),
+        "k_curve": (0.10, 0.95),
+        "pivot_threshold_deg": (5.0, 45.0),
+        "turn_min_pwm": (50, 240),
+        "turn_max_pwm": (80, 255),
     }
 
     PERSISTED_BOOL_SETTINGS: ClassVar[Tuple[str, ...]] = (

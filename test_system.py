@@ -120,14 +120,27 @@ def test_1_dual_pid_fused_us_and_360_safety():
     )
     assert m_cl["distance_source"] == "CAMERA", f"Far US reading must not override close camera target: {m_cl}"
     assert l_cl <= 0 and r_cl <= 0, f"Cart must not accelerate forward into close person: L={l_cl}, R={r_cl}"
-    # 1i. Full-PWM tank turn and proportional forward drive (far -> 255, moderate -> proportional < 255)
+    # 1i. In-place pivot when stationary & |bearing| > pivot_threshold_deg, plus proportional forward drive
     ctrl_turn = DualPIDCartController(CartConfig())
-    for step in range(12):
-        l_t, r_t, _ = ctrl_turn.compute_auto_command(
-            detected=True, cx=480, cy=240, box_height=280,
-            sensors_cm=(130, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033
+    for step in range(20):
+        l_t, r_t, m_t = ctrl_turn.compute_auto_command(
+            detected=True, cx=540, cy=240, box_height=280,
+            sensors_cm=(130, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
+            distance_m=1.25, bearing_deg=20.0, distance_source="GROUND"
         )
-    assert l_t == 255 and r_t == -255, f"Expected full 100% 4WD tank turn right: L={l_t}, R={r_t}"
+    assert 150 <= l_t <= 220 and r_t == -l_t and ctrl_turn.status_reason == "PIVOT_TO_TARGET", (
+        f"Expected bounded right pivot: L={l_t}, R={r_t}, reason={ctrl_turn.status_reason}, m={m_t}"
+    )
+
+    # Curve steering while moving must NOT reverse the inner track
+    ctrl_curve = DualPIDCartController(CartConfig())
+    for step in range(12):
+        l_cv, r_cv, _ = ctrl_curve.compute_auto_command(
+            detected=True, cx=520, cy=240, box_height=180,
+            sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
+            distance_m=1.90, bearing_deg=18.0, distance_source="GROUND"
+        )
+    assert l_cv > r_cv and r_cv >= 0, f"Inner track must not reverse while driving: L={l_cv}, R={r_cv}"
 
     ctrl_mid = DualPIDCartController(CartConfig())
     for step in range(10):
@@ -382,19 +395,19 @@ def test_5_uart_protocol_and_sensor_bypass():
 def test_6_31_settings_persistence_and_reset():
     cfg = CartConfig()
     all_settings = cfg.settings_dict()
-    assert len(all_settings) == 32, f"Expected 32 persisted settings after T2, got {len(all_settings)}"
+    assert len(all_settings) == 34, f"Expected 34 persisted settings after T3, got {len(all_settings)}"
 
     clean, errors = CartConfig.validate_settings({
         "yolo_conf_threshold": "0,55",
         "corner_clear_cm": 72,
         "corner_search_enabled": False,
-        "steer_kp": 0.65,
+        "steer_kp_deg": 5.2,
         "obstacle_stop_cm": 999,  # invalid (out of 15..80)
     })
     assert clean["yolo_conf_threshold"] == 0.55
     assert clean["corner_clear_cm"] == 72
     assert clean["corner_search_enabled"] is False
-    assert clean["steer_kp"] == 0.65
+    assert clean["steer_kp_deg"] == 5.2
     assert "obstacle_stop_cm" not in clean and len(errors) == 1
 
     with tempfile.TemporaryDirectory() as td:
@@ -548,17 +561,18 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/api/telemetry")
         assert res.status_code == 200
         telem = res.get_json()
-        assert len(telem["settings"]) == 32
+        assert len(telem["settings"]) == 34
         assert "d1_front" in telem["sensors"] and "d2_rear" in telem["sensors"]
         assert "distance_confidence" in telem["vision"] and "bearing_deg" in telem["vision"]
+        assert "turn_calibration" in telem
 
         res = client.get("/api/logs")
         assert res.status_code == 200
         diag = res.get_json()
         assert len(diag["stages"]) == 5 and "ESP32" in diag["stages"][3]["name"]
 
-        # 4. Settings update (all 31) & reset
-        res = client.post("/api/settings", json={"corner_clear_cm": 70, "steer_kp": 0.52})
+        # 4. Settings update & reset
+        res = client.post("/api/settings", json={"corner_clear_cm": 70, "steer_kp_deg": 5.0})
         assert res.status_code == 200 and res.get_json()["settings"]["corner_clear_cm"] == 70
 
         res = client.post("/api/settings/reset")
@@ -581,9 +595,11 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.post("/api/operators/whitelist", json={"whitelist_only": False})
         assert res.status_code == 200 and res.get_json()["whitelist_only"] is False
 
-        # 7. Mode switching & Calibration
+        # 7. Mode switching & Turn Calibration
         assert client.post("/api/mode", json={"mode": "MANUAL"}).get_json()["mode"] == "MANUAL"
         assert client.post("/api/manual", json={"x": 0.2, "y": 0.5, "max_pwm": 150}).status_code == 200
+        assert client.post("/api/calibrate_turn/start").get_json()["turn_calibration"]["active"] is True
+        assert client.post("/api/calibrate_turn/cancel").get_json()["turn_calibration"]["active"] is False
         assert client.post("/api/mode", json={"mode": "STOP"}).get_json()["mode"] == "STOP"
 
         # 8. Validation & CSRF protection checks

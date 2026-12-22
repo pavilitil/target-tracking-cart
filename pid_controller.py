@@ -243,6 +243,8 @@ class DualPIDCartController:
         error_x = 0.0
         error_h = 0.0
         dist_err_m = 0.0
+        e_deg = 0.0
+        e_pred_deg = 0.0
         used_source = distance_source if distance_source else "CAMERA"
         fused_dist_m = (
             float(distance_m)
@@ -277,12 +279,16 @@ class DualPIDCartController:
             else:
                 self._center_stable_since = None
 
-            # Steering: always full steer_max_pwm in the error direction (4WD skid-steer)
+            # Predicted bearing angle (deg) and rate from camera geometry
             error_x = float(offset_x)
-            error_x_rate = float(vx) if vx is not None else None
-            raw_angular = self.steering_pid.update(error_x, now, error_rate=error_x_rate)
-            if abs(raw_angular) > 0.0:
-                raw_angular = math.copysign(float(self.cfg.steer_max_pwm), raw_angular)
+            half_w = max(1.0, float(self.cfg.frame_width) * 0.5)
+            hfov_rad = math.radians(max(20.0, min(130.0, float(self.cfg.camera_hfov_deg))))
+            focal_px = half_w / math.tan(hfov_rad * 0.5)
+            u_norm = error_x / max(1.0, focal_px)
+            e_deg = float(bearing_deg) if bearing_deg is not None else math.degrees(math.atan(u_norm))
+            rate_deg_s = math.degrees(vx_val / (max(1.0, focal_px) * (1.0 + u_norm * u_norm)))
+            e_pred_deg = e_deg + rate_deg_s * float(self.cfg.steer_lead_s)
+            raw_angular = 0.0
 
             # Distance: meter-based proportional-derivative controller with deadband & deadzone linearization
             if distance_m is not None and distance_m > 0.0:
@@ -365,14 +371,9 @@ class DualPIDCartController:
                     min_pwm = float(self.cfg.min_effective_pwm)
                     max_pwm = float(self.cfg.speed_max_forward_pwm)
                     raw_linear = min_pwm + (max_pwm - min_pwm) * v_norm
-                    turn_pivot_thresh = max(self.cfg.steer_deadband_px + 32, 50)
-                    if abs(raw_angular) > 0.0 and abs(error_x) > turn_pivot_thresh:
-                        raw_linear = 0.0
-                        self.status_reason = "TURNING_TO_TARGET"
-                    else:
-                        self.status_reason = (
-                            f"FOLLOWING ({used_source})" if used_source != "CAMERA" else "FOLLOWING_FORWARD"
-                        )
+                    self.status_reason = (
+                        f"FOLLOWING ({used_source})" if used_source != "CAMERA" else "FOLLOWING_FORWARD"
+                    )
                 else:
                     raw_linear = 0.0
                     self.status_reason = "HOLDING_DISTANCE"
@@ -394,6 +395,36 @@ class DualPIDCartController:
                 else:
                     raw_linear = 0.0
                     self.status_reason = "TOO_CLOSE_HOLD"
+
+            # Proportional bearing steering:
+            # - While moving (raw_linear > 0): curve mix capped at ±k_curve * linear so inner track never reverses
+            # - While stationary (raw_linear == 0): in-place pivot only when |e_pred| > pivot_threshold_deg
+            deadband_deg = float(self.cfg.steer_deadband_deg)
+            kp_deg = float(self.cfg.steer_kp_deg)
+            if abs(e_pred_deg) <= deadband_deg:
+                e_eff_deg = 0.0
+            else:
+                e_eff_deg = e_pred_deg - deadband_deg if e_pred_deg > 0.0 else e_pred_deg + deadband_deg
+
+            if posture_state == "CROUCHED" or self.status_reason == "TTC_LOOMING_BRAKE":
+                raw_angular = 0.0
+            elif raw_linear > 0.0:
+                max_curve_ang = float(self.cfg.k_curve) * raw_linear
+                raw_angular = max(-max_curve_ang, min(max_curve_ang, kp_deg * e_eff_deg))
+            elif raw_linear == 0.0 and abs(e_pred_deg) > float(self.cfg.pivot_threshold_deg):
+                turn_min = float(self.cfg.turn_min_pwm)
+                turn_max = max(turn_min, float(self.cfg.turn_max_pwm))
+                mag = turn_min + kp_deg * max(0.0, abs(e_pred_deg) - deadband_deg)
+                mag = max(turn_min, min(turn_max, mag))
+                raw_angular = math.copysign(mag, e_pred_deg)
+                self.status_reason = "PIVOT_TO_TARGET"
+            else:
+                raw_angular = 0.0
+
+            self.steering_pid.last_p = round(kp_deg * e_eff_deg, 1)
+            self.steering_pid.last_i = 0.0
+            self.steering_pid.last_d = 0.0
+            self.steering_pid.last_output = round(raw_angular, 1)
 
             self._hold_linear = raw_linear
             self._hold_angular = raw_angular
@@ -553,6 +584,8 @@ class DualPIDCartController:
             "error_x": round(error_x, 1),
             "error_h": round(error_h, 1),
             "dist_err_m": round(dist_err_m, 3),
+            "bearing_deg": round(e_deg, 2),
+            "e_pred_deg": round(e_pred_deg, 2),
             "linear_pwm": round(self._smooth_linear, 1),
             "angular_pwm": round(self._smooth_angular, 1),
             "steer_p": round(self.steering_pid.last_p, 1),
