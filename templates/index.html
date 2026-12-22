@@ -501,13 +501,29 @@
 
 
           <details class="settings-group" open>
-            <summary>Обхід кутів та авто-розворот 180°</summary>
+            <summary>Покроковий пошук (LOOK) та обхід кутів</summary>
             <div class="group-body">
               <label class="checkbox-label mb-10">
-                <input type="checkbox" data-key="corner_search_enabled" checked>
-                <span>Увімкнути обхід кутів і розворот 180° при втраті збоку</span>
+                <input type="checkbox" data-key="corner_search_enabled">
+                <span>Увімкнути сліпий проїзд кута (PASS_CORNER)</span>
               </label>
               <div class="fields-grid-3">
+                <label class="field">
+                  <span>Крок пошуку (°)</span>
+                  <input type="number" step="1" min="5" max="45" data-key="search_step_deg" value="20">
+                </label>
+                <label class="field">
+                  <span>Пауза кадру (с)</span>
+                  <input type="number" step="0.05" min="0.10" max="1.50" data-key="search_pause_s" value="0.35">
+                </label>
+                <label class="field">
+                  <span>Макс. сектор (°)</span>
+                  <input type="number" step="5" min="20" max="180" data-key="search_max_deg" value="90">
+                </label>
+                <label class="field">
+                  <span>Швидкість (°/с)</span>
+                  <input type="number" step="1" min="10" max="120" data-key="search_turn_rate_deg_s" value="35">
+                </label>
                 <label class="field">
                   <span>Стіна в куті (см)</span>
                   <input type="number" step="1" min="15" max="80" data-key="corner_wall_cm" value="32">
@@ -523,14 +539,6 @@
                 <label class="field">
                   <span>PWM кута</span>
                   <input type="number" step="1" min="45" max="255" data-key="corner_pass_pwm" value="200">
-                </label>
-                <label class="field">
-                  <span>Пошук 180° (с)</span>
-                  <input type="number" step="0.1" min="1.0" max="8.0" data-key="search_pivot_max_s" value="3.8">
-                </label>
-                <label class="field">
-                  <span>PWM розвороту</span>
-                  <input type="number" step="1" min="45" max="255" data-key="search_pivot_pwm" value="255">
                 </label>
               </div>
             </div>

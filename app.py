@@ -23,6 +23,7 @@ from vision_tracker import (
     CameraStream,
     DetectionResult,
     PersonTracker,
+    VisualYawEstimator,
     compute_camera_focal_px,
     draw_hud_overlay,
 )
@@ -107,6 +108,7 @@ class RobotCartSupervisor:
         self.tracker = PersonTracker(
             self.cfg, on_scan_calibrate=self._on_scan_125m_calibrate
         )
+        self.yaw_estimator = VisualYawEstimator()
         self.tracker.set_operating_mode("STOP")
         self.tracker.set_stream_active(False)
 
@@ -572,25 +574,39 @@ class RobotCartSupervisor:
             with self._lock:
                 current_mode = self.mode
                 if self._turn_cal_active:
-                    if (loop_start - self._turn_cal_last_step_t) >= 0.40:
-                        self._turn_cal_last_step_t = loop_start
-                        self._turn_cal_pwm += 10
-                        if self._turn_cal_pwm > 255:
-                            self._turn_cal_pwm = 255
-                            self._turn_cal_active = False
-                            self._turn_cal_message = "Досягнуто 255 без руху — перевірте живлення та підлогу"
-                            self.mode = "STOP"
-                    if self._turn_cal_active:
-                        l_pwm = self._turn_cal_pwm
-                        r_pwm = -self._turn_cal_pwm
-                        self.pid.status_reason = f"TURN_CAL ({self._turn_cal_pwm} PWM)"
-                    else:
+                    yaw_deg, yaw_resp = self.yaw_estimator.update(frame, float(self.cfg.camera_hfov_deg))
+                    if yaw_resp >= 0.15 and abs(yaw_deg) >= 2.5 and self._turn_cal_pwm >= 80:
+                        pwm_hit = max(50, min(240, int(self._turn_cal_pwm)))
+                        self._turn_cal_active = False
+                        self._turn_cal_result_pwm = pwm_hit
+                        self._turn_cal_message = f"Авто-поріг знайдено: turn_min_pwm = {pwm_hit}"
+                        self.pid.update_gains(turn_min_pwm=pwm_hit)
+                        self.cfg.save_to_json()
+                        self.mode = "STOP"
                         l_pwm = 0
                         r_pwm = 0
-                        self.pid.status_reason = "TURN_CAL_DONE"
+                        self.pid.status_reason = "TURN_CAL_AUTO_DONE"
+                    else:
+                        if (loop_start - self._turn_cal_last_step_t) >= 0.40:
+                            self._turn_cal_last_step_t = loop_start
+                            self._turn_cal_pwm += 10
+                            if self._turn_cal_pwm > 255:
+                                self._turn_cal_pwm = 255
+                                self._turn_cal_active = False
+                                self._turn_cal_message = "Досягнуто 255 без руху — перевірте живлення та підлогу"
+                                self.mode = "STOP"
+                        if self._turn_cal_active:
+                            l_pwm = self._turn_cal_pwm
+                            r_pwm = -self._turn_cal_pwm
+                            self.pid.status_reason = f"TURN_CAL ({self._turn_cal_pwm} PWM)"
+                        else:
+                            l_pwm = 0
+                            r_pwm = 0
+                            self.pid.status_reason = "TURN_CAL_DONE"
                     metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": float(l_pwm)}
                 elif current_mode == "AUTO":
                     if not self.uart.is_simulation_mode() and self.camera.source_type == "DEMO_SIMULATOR":
+                        self.yaw_estimator.reset()
                         l_pwm = 0
                         r_pwm = 0
                         self.pid.status_reason = "CAMERA_FAULT_LOCKOUT"
@@ -601,6 +617,13 @@ class RobotCartSupervisor:
                             "angular_pwm": 0.0,
                         }
                     else:
+                        if self.pid.is_look_search_active():
+                            vis_yaw_deg, vis_yaw_resp = self.yaw_estimator.update(
+                                frame, float(self.cfg.camera_hfov_deg)
+                            )
+                        else:
+                            self.yaw_estimator.reset()
+                            vis_yaw_deg, vis_yaw_resp = None, 0.0
                         l_pwm, r_pwm, metrics = self.pid.compute_auto_command(
                             detected=det.detected,
                             cx=det.cx,
@@ -615,6 +638,8 @@ class RobotCartSupervisor:
                             v_distance_mps=det.v_distance_mps,
                             distance_source=det.distance_source,
                             bearing_deg=det.bearing_deg,
+                            visual_yaw_deg=vis_yaw_deg,
+                            visual_yaw_response=vis_yaw_resp,
                         )
                 elif current_mode == "MANUAL":
                     if loop_start - self._manual_last_cmd_time > 0.60:

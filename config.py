@@ -109,18 +109,21 @@ class CartConfig:
     # Acceleration / deceleration limits on RPi side (PWM units per control tick @ 30Hz)
     soft_ramp_accel_step: float = 20.0
     soft_ramp_decel_step: float = 28.0
-    # Short occlusion window: keep the previous motion vector (decaying) while the person is
-    # hidden for less than this; afterwards trigger corner/search or ramp smoothly down to 0.
-    target_lost_timeout_s: float = 0.40
+    # Short calm loss window (1.0 s): linear ramps smoothly to 0, steering stays still.
+    target_lost_timeout_s: float = 1.0
 
-    # --- Corridor Navigation: PASS_CORNER & SEARCH_PIVOT 180° ---
-    corner_search_enabled: bool = True
+    # --- Stepped Visual-Yaw LOOK Search & Optional Corner Pass ---
+    corner_search_enabled: bool = False
     corner_wall_cm: int = 32            # Side wall threshold indicating cart is beside a corner wall
     corner_clear_cm: int = 65           # Side clearance threshold signaling open passage around corner
     corner_pass_max_s: float = 1.8      # Max straight-ahead time to clear corner wall before pivoting
     corner_pass_pwm: int = 200          # Forward PWM while passing wall corner (4WD load)
-    search_pivot_max_s: float = 3.8     # Max 180° tank-turn search duration before safe stop
-    search_pivot_pwm: int = 255         # Tank-turn PWM during the 180° search
+    search_step_deg: float = 20.0       # Angular step per LOOK turn pulse (deg)
+    search_pause_s: float = 0.35        # Pause duration between LOOK steps for clean camera frame (s)
+    search_max_deg: float = 90.0        # Total max yaw sweep before stopping with TARGET_LOST (deg)
+    search_turn_rate_deg_s: float = 35.0  # Time-based yaw fallback when phaseCorrelate response is low
+    search_pivot_max_s: float = 3.8     # Legacy compat (not persisted)
+    search_pivot_pwm: int = 255         # Legacy compat (not persisted)
 
     # --- Motor PWM & Calibration Limits ---
     max_pwm: int = 255
@@ -154,11 +157,15 @@ class CartConfig:
         "obstacle_stop_cm": (15, 80),
         "obstacle_slow_cm": (40, 180),
         "side_nudge_cm": (15, 100),
-        # Group 2: Corner Pass & 180° Pivot Search (6 numeric + 1 bool below)
+        # Group 2: Corner Pass & Stepped LOOK Search
         "corner_wall_cm": (15, 80),
         "corner_clear_cm": (35, 150),
         "corner_pass_max_s": (0.4, 5.0),
         "corner_pass_pwm": (45, 255),
+        "search_step_deg": (5.0, 45.0),
+        "search_pause_s": (0.10, 1.50),
+        "search_max_deg": (20.0, 180.0),
+        "search_turn_rate_deg_s": (10.0, 120.0),
         "search_pivot_max_s": (1.0, 8.0),
         "search_pivot_pwm": (45, 255),
         # Group 3: Motors, Speed, Distance & Camera

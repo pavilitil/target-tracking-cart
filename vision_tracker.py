@@ -158,6 +158,36 @@ def read_cpu_temperature_c() -> float:
         return 45.0
 
 
+class VisualYawEstimator:
+    """
+    Lightweight frame-to-frame yaw estimator using cv2.phaseCorrelate on 160x120 grayscale
+    images with a cached Hanning window. Positive delta_yaw_deg = turning RIGHT (scene moves left).
+    """
+
+    def __init__(self, width: int = 160, height: int = 120) -> None:
+        self._w = width
+        self._h = height
+        self._hann = cv2.createHanningWindow((width, height), cv2.CV_32F)
+        self._prev: Optional[np.ndarray] = None
+
+    def reset(self) -> None:
+        self._prev = None
+
+    def update(self, frame: np.ndarray, hfov_deg: float = 53.5) -> Tuple[float, float]:
+        if frame is None or frame.size == 0:
+            return 0.0, 0.0
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        small = cv2.resize(gray, (self._w, self._h), interpolation=cv2.INTER_AREA).astype(np.float32)
+        if self._prev is None:
+            self._prev = small
+            return 0.0, 0.0
+        (dx, _dy), response = cv2.phaseCorrelate(self._prev, small, self._hann)
+        self._prev = small
+        f_160 = compute_camera_focal_px(self._w, hfov_deg)
+        delta_yaw_deg = -math.degrees(math.atan(float(dx) / max(1.0, f_160)))
+        return float(delta_yaw_deg), float(response)
+
+
 def read_throttled_bitmask() -> int:
     """Reads Raspberry Pi 4 PMIC / firmware under-voltage and thermal throttle bitmask."""
     sysfs_path = "/sys/devices/platform/soc/soc:firmware/get_throttled"

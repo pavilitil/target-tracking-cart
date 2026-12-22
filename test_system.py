@@ -100,18 +100,18 @@ def test_1_dual_pid_fused_us_and_360_safety():
     )
     assert l == 0 and r == 0 and "POSTURE_HOLD" in ctrl.status_reason
 
-    # 1g. Short occlusion hold (< 0.4s)
+    # 1g. Short calm loss window (< 1.0s): linear decays smoothly, steering stays 0
     ctrl_occ = DualPIDCartController(CartConfig(corner_search_enabled=False))
     for i in range(6):
         ctrl_occ.compute_auto_command(
             detected=True, cx=320, cy=240, box_height=175,
             sensors_cm=(220, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + i * 0.033
         )
-    l_hold, r_hold, _ = ctrl_occ.compute_auto_command(
+    l_hold, r_hold, m_hold = ctrl_occ.compute_auto_command(
         detected=False, cx=320, cy=240, box_height=0,
-        sensors_cm=(220, 200, 150, 150), now=t0 + 0.30
+        sensors_cm=(220, 200, 150, 150), now=t0 + 0.50
     )
-    assert l_hold > 0 and r_hold > 0 and "OCCLUSION_HOLD" in ctrl_occ.status_reason
+    assert l_hold > 0 and r_hold > 0 and m_hold["angular_pwm"] == 0.0 and "OCCLUSION_HOLD" in ctrl_occ.status_reason
     # 1h. FUSED_US guard: far wall behind close person (between legs) must NOT pull distance outward!
     ctrl_close = DualPIDCartController(CartConfig())
     l_cl, r_cl, m_cl = ctrl_close.compute_auto_command(
@@ -162,7 +162,7 @@ def test_1_dual_pid_fused_us_and_360_safety():
     print("[PASS] 1/8 PID, FUSED_US, front/rear stop, TTC, crouch, occlusion.")
 
 
-# Suite 2: PASS_CORNER and SEARCH_PIVOT 180°
+# Suite 2: Stepped LOOK search (with optional PASS_CORNER) -> TARGET_LOST
 def test_2_corridor_pass_corner_and_search_pivot():
     cfg = CartConfig(
         corner_search_enabled=True,
@@ -170,52 +170,62 @@ def test_2_corridor_pass_corner_and_search_pivot():
         corner_clear_cm=65,
         corner_pass_max_s=1.8,
         corner_pass_pwm=85,
-        search_pivot_max_s=3.8,
-        search_pivot_pwm=95,
+        search_step_deg=20.0,
+        search_pause_s=0.35,
+        search_max_deg=90.0,
+        search_turn_rate_deg_s=40.0,
     )
     ctrl = DualPIDCartController(cfg)
     t = 200.0
 
-    # Operator exits to the RIGHT while a right-side wall is at 25 cm (< 32 cm)
+    # Operator exits strictly near RIGHT edge (cx >= 580) AND moving outward (vx > 20)
     ctrl.compute_auto_command(
-        detected=True, cx=560, cy=240, box_height=220,
+        detected=True, cx=595, cy=240, box_height=220,
         sensors_cm=(200, 200, 160, 25), vx=120.0, v_box_height=0.0, now=t
     )
-    # After target_lost_timeout_s (0.40s) with wall still at 28 cm -> must enter PASS_CORNER_RIGHT
+    # After target_lost_timeout_s (1.0s) with wall still at 28 cm -> enters PASS_CORNER_RIGHT
     for step in range(6):
         l, r, m = ctrl.compute_auto_command(
-            detected=False, cx=560, cy=240, box_height=0,
-            sensors_cm=(200, 200, 160, 28), now=t + 0.45 + step * 0.05
+            detected=False, cx=595, cy=240, box_height=0,
+            sensors_cm=(200, 200, 160, 28), now=t + 1.05 + step * 0.05
         )
     assert "PASS_CORNER_RIGHT" in ctrl.status_reason, f"Expected PASS_CORNER_RIGHT, got {ctrl.status_reason}"
     assert l > 0 and r > 0 and m["nav_state"] == "PASS_CORNER"
 
-    # Once right passage opens (>= 65 cm, e.g., 95 cm) -> transitions into SEARCH_PIVOT_RIGHT (tank turn right)
+    # Once right passage opens (>= 65 cm) -> transitions into stepped LOOK_TURN
     for step in range(10):
         l, r, m = ctrl.compute_auto_command(
-            detected=False, cx=560, cy=240, box_height=0,
-            sensors_cm=(200, 200, 160, 95), now=t + 0.85 + step * 0.05
+            detected=False, cx=595, cy=240, box_height=0,
+            sensors_cm=(200, 200, 160, 95), now=t + 1.45 + step * 0.04,
+            visual_yaw_deg=1.0, visual_yaw_response=0.5,
         )
-    assert "SEARCH_PIVOT_RIGHT" in ctrl.status_reason, f"Expected SEARCH_PIVOT_RIGHT, got {ctrl.status_reason}"
-    assert l > 0 and r < 0 and m["nav_state"] == "SEARCH_PIVOT", f"Expected right tank pivot: L={l}, R={r}"
+    assert "SEARCH_LOOK_RIGHT" in ctrl.status_reason, f"Expected SEARCH_LOOK_RIGHT, got {ctrl.status_reason}"
+    assert l > 0 and r < 0 and m["nav_state"] == "LOOK_TURN", f"Expected right look turn: L={l}, R={r}"
 
-    # After search_pivot_max_s (3.8s) without finding person -> stops safely
-    for step in range(12):
+    # Sweep past search_max_deg (90°) -> stops with TARGET_LOST
+    cur_t = t + 2.0
+    for _ in range(120):
+        cur_t += 0.05
         l, r, m = ctrl.compute_auto_command(
-            detected=False, cx=560, cy=240, box_height=0,
-            sensors_cm=(200, 200, 160, 95), now=t + 5.2 + step * 0.05
+            detected=False, cx=595, cy=240, box_height=0,
+            sensors_cm=(200, 200, 160, 95), now=cur_t,
+            visual_yaw_deg=3.0 if m["nav_state"] == "LOOK_TURN" else 0.0,
+            visual_yaw_response=0.5,
         )
-    assert l == 0 and r == 0 and ctrl.status_reason == "TARGET_LOST_SOFT_STOP"
-    # Stale exit_dir clears after target stays stably centered >= 1.0 s (no surprise pivot in open room)
+        if m["nav_state"] == "DONE":
+            break
+    assert l == 0 and r == 0 and ctrl.status_reason == "TARGET_LOST"
+
+    # Stale exit_dir clears after target stays stably centered >= 0.5 s
     ctrl2 = DualPIDCartController(cfg)
     ctrl2.compute_auto_command(
-        detected=True, cx=120, cy=240, box_height=240,
+        detected=True, cx=40, cy=240, box_height=240,
         sensors_cm=(200, 200, 160, 160), vx=-90.0, v_box_height=0.0, now=300.0
     )
     for step in range(4):
         ctrl2.compute_auto_command(
             detected=True, cx=320, cy=240, box_height=240,
-            sensors_cm=(200, 200, 160, 160), vx=0.0, v_box_height=0.0, now=300.5 + step * 0.4
+            sensors_cm=(200, 200, 160, 160), vx=0.0, v_box_height=0.0, now=300.5 + step * 0.3
         )
     for step in range(4):
         l_c, r_c, m_c = ctrl2.compute_auto_command(
@@ -223,22 +233,22 @@ def test_2_corridor_pass_corner_and_search_pivot():
             sensors_cm=(200, 200, 160, 160), now=303.0 + step * 0.05
         )
         assert m_c["nav_state"] == "NONE" and m_c["angular_pwm"] == 0.0
-    assert l_c == 0 and r_c == 0 and ctrl2.status_reason == "TARGET_LOST_SOFT_STOP", (
-        f"Stale exit_dir should have cleared after staying centered: L={l_c}, R={r_c}, m={m_c}"
+    assert l_c == 0 and r_c == 0 and ctrl2.status_reason == "TARGET_LOST", (
+        f"Stale exit_dir should have cleared: L={l_c}, R={r_c}, reason={ctrl2.status_reason}"
     )
 
-    # Tight side wall (< 20 cm) blocks tank pivot to prevent corner scraping
+    # Tight side wall (< 20 cm) blocks LOOK turn to prevent corner scraping
     ctrl3 = DualPIDCartController(cfg)
     ctrl3.compute_auto_command(
-        detected=True, cx=560, cy=240, box_height=220,
+        detected=True, cx=600, cy=240, box_height=220,
         sensors_cm=(200, 200, 160, 100), vx=120.0, v_box_height=0.0, now=400.0
     )
     l_blk, r_blk, _ = ctrl3.compute_auto_command(
-        detected=False, cx=560, cy=240, box_height=0,
-        sensors_cm=(200, 200, 15, 100), now=400.6
+        detected=False, cx=600, cy=240, box_height=0,
+        sensors_cm=(200, 200, 15, 100), now=401.2
     )
     assert l_blk == 0 and r_blk == 0 and "BLOCKED_SIDE" in ctrl3.status_reason
-    print("[PASS] 2/8 PASS_CORNER -> SEARCH_PIVOT 180° -> stop.")
+    print("[PASS] 2/8 PASS_CORNER -> stepped LOOK search -> TARGET_LOST.")
 
 
 # Suite 3: Alpha-beta filter, NCNN priority, OpenMP, SLEEP_IDLE/ECO_IDLE
@@ -395,7 +405,7 @@ def test_5_uart_protocol_and_sensor_bypass():
 def test_6_31_settings_persistence_and_reset():
     cfg = CartConfig()
     all_settings = cfg.settings_dict()
-    assert len(all_settings) == 34, f"Expected 34 persisted settings after T3, got {len(all_settings)}"
+    assert len(all_settings) == 38, f"Expected 38 persisted settings after T4, got {len(all_settings)}"
 
     clean, errors = CartConfig.validate_settings({
         "yolo_conf_threshold": "0,55",
@@ -561,7 +571,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/api/telemetry")
         assert res.status_code == 200
         telem = res.get_json()
-        assert len(telem["settings"]) == 34
+        assert len(telem["settings"]) == 38
         assert "d1_front" in telem["sensors"] and "d2_rear" in telem["sensors"]
         assert "distance_confidence" in telem["vision"] and "bearing_deg" in telem["vision"]
         assert "turn_calibration" in telem

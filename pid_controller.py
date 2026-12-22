@@ -155,11 +155,17 @@ class DualPIDCartController:
         self._filtered_dist_rate: float = 0.0
         self.status_reason: str = "IDLE"
 
-        # Corridor navigation state (PASS_CORNER -> SEARCH_PIVOT 180°)
+        # Search state (optional PASS_CORNER -> stepped LOOK_TURN / LOOK_PAUSE)
         self._last_exit_dir: int = 0          # -1 (left), +1 (right), 0 (none)
         self._center_stable_since: Optional[float] = None
-        self._nav_state: str = "NONE"         # "NONE" | "PASS_CORNER" | "SEARCH_PIVOT" | "DONE"
+        self._nav_state: str = "NONE"         # "NONE" | "PASS_CORNER" | "LOOK_TURN" | "LOOK_PAUSE" | "DONE"
         self._nav_phase_start: float = 0.0
+        self._look_step_accum_deg: float = 0.0
+        self._look_total_accum_deg: float = 0.0
+        self._prev_search_time: Optional[float] = None
+
+    def is_look_search_active(self) -> bool:
+        return self._nav_state in ("LOOK_TURN", "LOOK_PAUSE")
 
     def reset(self) -> None:
         self.steering_pid.reset()
@@ -178,6 +184,9 @@ class DualPIDCartController:
         self._center_stable_since = None
         self._nav_state = "NONE"
         self._nav_phase_start = 0.0
+        self._look_step_accum_deg = 0.0
+        self._look_total_accum_deg = 0.0
+        self._prev_search_time = None
         self.status_reason = "STOPPED"
 
     def sync_from_config(self) -> None:
@@ -230,6 +239,8 @@ class DualPIDCartController:
         v_distance_mps: Optional[float] = None,
         distance_source: str = "CAMERA",
         bearing_deg: Optional[float] = None,
+        visual_yaw_deg: Optional[float] = None,
+        visual_yaw_response: float = 0.0,
     ) -> Tuple[int, int, Dict[str, Any]]:
         """
         Calculates (left_pwm, right_pwm, debug_metrics) in AUTO AI mode.
@@ -256,25 +267,24 @@ class DualPIDCartController:
             self._last_seen_time = now
             self._occlusion_active = False
             self._nav_state = "NONE"
+            self._look_step_accum_deg = 0.0
+            self._look_total_accum_deg = 0.0
+            self._prev_search_time = None
 
-            # Record exit-side hint for corridor corner pass / 180° pivot if target disappears off-edge
+            # Record exit-side hint strictly when target exits near edge AND moves outward
             offset_x = cx - frame_center_x
             vx_val = float(vx) if vx is not None else 0.0
-            if cx <= 190 or vx_val <= -70.0:
+            if cx <= 60 and vx_val < -20.0:
                 self._last_exit_dir = -1
                 self._center_stable_since = None
-            elif cx >= (self.cfg.frame_width - 190) or vx_val >= 70.0:
+            elif cx >= (self.cfg.frame_width - 60) and vx_val > 20.0:
                 self._last_exit_dir = 1
                 self._center_stable_since = None
-            elif box_height >= int(self.cfg.target_box_height_px * 0.85) and abs(offset_x) >= 30:
-                # Close operator walking past the cart -> remember which side they passed on
-                self._last_exit_dir = -1 if offset_x < 0 else 1
-                self._center_stable_since = None
-            elif abs(offset_x) <= 95 and abs(vx_val) < 40.0:
-                # Target stably back in center -> clear stale exit direction after 1.0 s
+            elif abs(offset_x) <= 100:
+                # Target stably back in center -> clear stale exit direction after 0.5 s
                 if self._center_stable_since is None:
                     self._center_stable_since = now
-                elif (now - self._center_stable_since) >= 1.0:
+                elif (now - self._center_stable_since) >= 0.5:
                     self._last_exit_dir = 0
             else:
                 self._center_stable_since = None
@@ -435,27 +445,37 @@ class DualPIDCartController:
                 else float("inf")
             )
             if lost_elapsed < self.cfg.target_lost_timeout_s:
+                # Calm loss window: linear smoothly ramps down to 0, steering stays stationary
                 self._occlusion_active = True
                 tau = max(0.05, float(self.cfg.occlusion_decay_tau_s))
                 decay = math.exp(-lost_elapsed / tau)
                 raw_linear = self._hold_linear * decay
-                raw_angular = self._hold_angular * decay
+                raw_angular = 0.0
+                self._prev_search_time = now
                 self.status_reason = f"OCCLUSION_HOLD ({lost_elapsed:.2f}s)"
-            elif self.cfg.corner_search_enabled and self._last_exit_dir != 0 and self._nav_state != "DONE":
-                # Target left the frame: PASS_CORNER (clear the side wall), then SEARCH_PIVOT 180°
+            elif self._last_exit_dir != 0 and self._nav_state != "DONE":
                 self._occlusion_active = False
                 self.steering_pid.reset()
                 self.speed_pid.reset()
                 turn_dir = self._last_exit_dir  # -1 = left, +1 = right
                 side_cm = d3_left if turn_dir < 0 else d4_right
                 dir_label = "LEFT" if turn_dir < 0 else "RIGHT"
+                dt_s = 0.033 if self._prev_search_time is None else max(0.0, min(0.25, now - self._prev_search_time))
+                self._prev_search_time = now
 
                 if self._nav_state == "NONE":
-                    if (not sensor_bypass) and (side_cm <= self.cfg.corner_wall_cm) and (d1_front >= self.cfg.obstacle_stop_cm + 8):
+                    self._look_step_accum_deg = 0.0
+                    self._look_total_accum_deg = 0.0
+                    if (
+                        self.cfg.corner_search_enabled
+                        and (not sensor_bypass)
+                        and (side_cm <= self.cfg.corner_wall_cm)
+                        and (d1_front >= self.cfg.obstacle_stop_cm + 8)
+                    ):
                         self._nav_state = "PASS_CORNER"
                         self._nav_phase_start = now
                     else:
-                        self._nav_state = "SEARCH_PIVOT"
+                        self._nav_state = "LOOK_TURN"
                         self._nav_phase_start = now
 
                 if self._nav_state == "PASS_CORNER":
@@ -467,34 +487,57 @@ class DualPIDCartController:
                         or pass_elapsed >= self.cfg.corner_pass_max_s
                         or front_blocked
                     ):
-                        self._nav_state = "SEARCH_PIVOT"
+                        self._nav_state = "LOOK_TURN"
                         self._nav_phase_start = now
                     else:
                         raw_linear = float(self.cfg.corner_pass_pwm)
-                        # Keep gently clear of the corner wall while passing straight
                         raw_angular = (-turn_dir * 16.0) if side_cm < self.cfg.corner_wall_cm else 0.0
                         self.status_reason = f"PASS_CORNER_{dir_label} ({side_cm}cm)"
 
-                if self._nav_state == "SEARCH_PIVOT":
-                    pivot_elapsed = now - self._nav_phase_start
+                if self._nav_state == "LOOK_TURN":
                     if (not sensor_bypass) and min(d3_left, d4_right) < 20:
                         raw_linear = 0.0
                         raw_angular = 0.0
-                        self.status_reason = f"SEARCH_PIVOT_BLOCKED_SIDE ({min(d3_left, d4_right)}cm)"
-                    elif pivot_elapsed >= self.cfg.search_pivot_max_s:
-                        self._nav_state = "DONE"
-                        self._last_exit_dir = 0
-                        raw_linear = 0.0
-                        raw_angular = 0.0
-                        self.status_reason = "TARGET_LOST_SOFT_STOP"
+                        self.status_reason = f"SEARCH_LOOK_BLOCKED_SIDE ({min(d3_left, d4_right)}cm)"
                     else:
-                        raw_linear = 0.0
-                        raw_angular = float(turn_dir * self.cfg.search_pivot_pwm)
-                        self.status_reason = f"SEARCH_PIVOT_{dir_label} ({pivot_elapsed:.1f}s)"
+                        if visual_yaw_deg is not None and visual_yaw_response >= 0.12:
+                            dyaw = abs(float(visual_yaw_deg))
+                        else:
+                            dyaw = dt_s * float(self.cfg.search_turn_rate_deg_s)
+                        self._look_step_accum_deg += dyaw
+                        self._look_total_accum_deg += dyaw
+
+                        if self._look_total_accum_deg >= float(self.cfg.search_max_deg):
+                            self._nav_state = "DONE"
+                            self._last_exit_dir = 0
+                            raw_linear = 0.0
+                            raw_angular = 0.0
+                            self.status_reason = "TARGET_LOST"
+                        elif self._look_step_accum_deg >= float(self.cfg.search_step_deg):
+                            self._look_step_accum_deg = 0.0
+                            self._nav_state = "LOOK_PAUSE"
+                            self._nav_phase_start = now
+                            raw_linear = 0.0
+                            raw_angular = 0.0
+                            self.status_reason = f"SEARCH_LOOK_PAUSE_{dir_label} ({self._look_total_accum_deg:.0f}°)"
+                        else:
+                            turn_pwm = min(float(self.cfg.turn_min_pwm), float(self.cfg.turn_max_pwm))
+                            raw_linear = 0.0
+                            raw_angular = float(turn_dir * turn_pwm)
+                            self.status_reason = f"SEARCH_LOOK_{dir_label} ({self._look_total_accum_deg:.0f}°)"
+                elif self._nav_state == "LOOK_PAUSE":
+                    raw_linear = 0.0
+                    raw_angular = 0.0
+                    if (now - self._nav_phase_start) >= float(self.cfg.search_pause_s):
+                        self._nav_state = "LOOK_TURN"
+                        self._nav_phase_start = now
+                        self.status_reason = f"SEARCH_LOOK_{dir_label} ({self._look_total_accum_deg:.0f}°)"
+                    else:
+                        self.status_reason = f"SEARCH_LOOK_PAUSE_{dir_label} ({self._look_total_accum_deg:.0f}°)"
                 elif self._nav_state == "DONE":
                     raw_linear = 0.0
                     raw_angular = 0.0
-                    self.status_reason = "TARGET_LOST_SOFT_STOP"
+                    self.status_reason = "TARGET_LOST"
             else:
                 self._occlusion_active = False
                 self._hold_linear = 0.0
@@ -503,7 +546,8 @@ class DualPIDCartController:
                 raw_angular = 0.0
                 self.steering_pid.reset()
                 self.speed_pid.reset()
-                self.status_reason = "TARGET_LOST_SOFT_STOP"
+                self._prev_search_time = None
+                self.status_reason = "TARGET_LOST"
 
         # Ultrasonic obstacle limits (skipped when bench sensor_bypass is active)
         if not sensor_bypass:
@@ -597,5 +641,6 @@ class DualPIDCartController:
             "distance_source": distance_source,
             "fused_distance_m": fused_dist_m,
             "nav_state": self._nav_state,
+            "look_total_deg": round(self._look_total_accum_deg, 1),
         }
         return left_pwm, right_pwm, metrics

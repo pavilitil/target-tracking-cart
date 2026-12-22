@@ -1109,10 +1109,15 @@ async function pollTelemetry() {
       settingsHydrated = true;
     }
 
-    // Audio alert on obstacle stop transitions
-    const criticalKey = String(m.status_reason).includes("OBSTACLE") ? "OBS" : "";
+    // Audio alert on obstacle stop or TARGET_LOST transitions
+    const reasonStr = String(m.status_reason || "");
+    const criticalKey = reasonStr.includes("OBSTACLE")
+      ? "OBS"
+      : reasonStr === "TARGET_LOST" && currentMode === "AUTO"
+      ? "LOST"
+      : "";
     if (criticalKey && criticalKey !== lastAlertState) {
-      playBeep(440, 0.18);
+      playBeep(criticalKey === "LOST" ? 660 : 440, criticalKey === "LOST" ? 0.25 : 0.18);
     }
     lastAlertState = criticalKey;
   } catch (_) {
