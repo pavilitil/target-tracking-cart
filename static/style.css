@@ -1231,6 +1231,15 @@ button { font-family: inherit; }
   flex-direction: column;
   gap: 4px;
   min-width: 180px;
+  flex: 1;
+}
+
+.net-switch-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  align-items: center;
 }
 
 #network-qr-canvas {

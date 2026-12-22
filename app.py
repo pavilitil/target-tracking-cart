@@ -8,6 +8,7 @@ from collections import deque
 import logging
 import math
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -869,6 +870,36 @@ def pwa_service_worker():
     return resp
 
 
+def _list_wifi_profiles(active_con: str = "") -> List[Dict[str, Any]]:
+    profiles: List[Dict[str, Any]] = []
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT-PRIORITY", "con", "show"],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        for line in out.splitlines():
+            parts = line.rsplit(":", 2)
+            if len(parts) == 3 and parts[1] == "802-11-wireless":
+                name = parts[0]
+                try:
+                    prio = int(parts[2])
+                except ValueError:
+                    prio = 0
+                profiles.append(
+                    {
+                        "name": name,
+                        "priority": prio,
+                        "active": name == active_con,
+                        "is_ap": name == "cartap",
+                    }
+                )
+        profiles.sort(key=lambda p: (-int(p["priority"]), str(p["name"])))
+    except Exception:
+        pass
+    return profiles
+
+
 @app.route("/api/network", methods=["GET"])
 def api_network():
     hostname = socket.gethostname() or "cart"
@@ -901,8 +932,8 @@ def api_network():
             mode = "ap"
 
     primary_ip = "192.168.4.1" if mode == "ap" else (ips[0] if ips else "192.168.4.1")
-    port = int(supervisor.cfg.flask_port)
-    primary_url = f"http://{primary_ip}/" if mode == "ap" else f"http://{primary_ip}:{port}/"
+    primary_url = f"http://{primary_ip}/"
+    profiles = _list_wifi_profiles(active_con)
     return jsonify(
         {
             "ok": True,
@@ -913,8 +944,64 @@ def api_network():
             "active_connection": active_con,
             "mode": mode,
             "primary_url": primary_url,
+            "profiles": profiles,
+            "can_switch": os.path.exists("/usr/local/sbin/cart-net-switch"),
         }
     )
+
+
+@app.route("/api/network/switch", methods=["POST"])
+def api_network_switch():
+    data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
+    with supervisor._lock:
+        if supervisor.mode != "STOP":
+            return jsonify({"ok": False, "error": "Перемикання мережі дозволено лише в режимі STOP"}), 409
+
+    profile = str(data.get("profile", "")).strip()
+    if not profile or not re.fullmatch(r"[A-Za-z0-9._\-' ]{1,64}", profile):
+        return jsonify({"ok": False, "error": "Некоректна назва Wi-Fi профілю"}), 400
+
+    valid_names = {p["name"] for p in _list_wifi_profiles()}
+    if valid_names and profile not in valid_names:
+        return jsonify({"ok": False, "error": f"Профіль '{profile}' не знайдено в NetworkManager"}), 400
+
+    helper = "/usr/local/sbin/cart-net-switch"
+    if not os.path.exists(helper):
+        return jsonify(
+            {
+                "ok": False,
+                "error": "Потрібно одноразово виконати sudo ./tools/setup_network.sh",
+            }
+        ), 503
+
+    def _do_switch():
+        time.sleep(0.8)
+        try:
+            proc = subprocess.run(
+                ["sudo", "-n", helper, profile],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+            )
+            logger.info(
+                "Network switch to '%s' finished (rc=%d): %s",
+                profile,
+                proc.returncode,
+                (proc.stdout + " " + proc.stderr).strip(),
+            )
+        except Exception as exc:
+            logger.error("Network switch to '%s' failed: %s", profile, exc)
+
+    threading.Thread(target=_do_switch, name="NetSwitchThread", daemon=True).start()
+    hint = (
+        "Підключіться до Wi-Fi CART-AP і відкрийте http://192.168.4.1 або http://cart.local"
+        if profile == "cartap"
+        else f"Перемикаємося на '{profile}' (якщо недоступна — через 15 с повернеться CART-AP)"
+    )
+    return jsonify({"ok": True, "profile": profile, "message": hint})
 
 
 @app.route("/manifest.json")

@@ -19,6 +19,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF_FILE="${1:-$SCRIPT_DIR/wifi_profiles.conf}"
 STATIONARY_PRIO="${STATIONARY_WIFI_PRIORITY:-50}"
+AP_PRIO="${CART_AP_PRIORITY:-80}"
 AP_CON="cartap"
 
 if [[ ! -f "$CONF_FILE" ]]; then
@@ -43,9 +44,10 @@ while IFS=: read -r cname ctype; do
   nmcli con modify "$cname" connection.autoconnect yes connection.autoconnect-priority "$STATIONARY_PRIO"
 done < <(nmcli -t -f NAME,TYPE con show)
 
-# Ensure fallback AP stays at priority 10 if present
+# Ensure CART-AP stays above stationary Wi-Fi (default 80) and below mobile hotspots (110..130)
 if nmcli -t -f NAME con show | grep -Fxq "$AP_CON"; then
-  nmcli con modify "$AP_CON" connection.autoconnect yes connection.autoconnect-priority 10
+  echo "Setting '$AP_CON' priority to ${AP_PRIO}..."
+  nmcli con modify "$AP_CON" connection.autoconnect yes connection.autoconnect-priority "$AP_PRIO"
 fi
 
 # Add or update each mobile hotspot profile WITHOUT activating it

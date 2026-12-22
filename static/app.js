@@ -1015,11 +1015,44 @@ async function fetchNetworkInfo() {
     if (modeEl) modeEl.textContent = `Режим: ${modeLabel}`;
     const qrTarget = data.primary_url || window.location.origin + "/";
     if (urlEl) urlEl.textContent = qrTarget;
-    if (altEl) altEl.textContent = `mDNS: ${data.mdns_url || "http://cart.local/"} · AP: ${data.ap_url || "http://192.168.4.1/"}`;
+    if (altEl) altEl.textContent = `Єдина адреса: ${data.mdns_url || "http://cart.local/"} · AP: ${data.ap_url || "http://192.168.4.1/"}`;
+    const sel = document.getElementById("net-profile-select");
+    if (sel && Array.isArray(data.profiles)) {
+      const prev = sel.value;
+      sel.replaceChildren();
+      data.profiles.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = `${p.name} (p=${p.priority})${p.active ? " ✓" : ""}`;
+        sel.appendChild(opt);
+      });
+      if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+    }
     if (canvas && typeof window.renderQrCanvas === "function") {
       window.renderQrCanvas(canvas, qrTarget, 4);
     }
   } catch (_) {}
+}
+
+async function switchNetworkProfile(profileName) {
+  if (currentMode !== "STOP") {
+    alert("Переведіть візок у режим STOP перед перемиканням мережі.");
+    return;
+  }
+  if (!profileName) return;
+  const label = profileName === "cartap" ? "точку доступу CART-AP (192.168.4.1)" : `Wi-Fi «${profileName}»`;
+  if (!confirm(`Перемкнути візок на ${label}? Поточне з'єднання розірветься.`)) return;
+  try {
+    const res = await apiPost("/api/network/switch", { profile: profileName });
+    showSettingsToast(res.ok ? (res.message || "Перемикання запущено...") : (res.error || "Помилка перемикання"));
+  } catch (err) {
+    console.error("Network switch error:", err);
+  }
+}
+
+function switchSelectedNetwork() {
+  const sel = document.getElementById("net-profile-select");
+  if (sel && sel.value) switchNetworkProfile(sel.value);
 }
 
 function setOfflineBanner(offline) {

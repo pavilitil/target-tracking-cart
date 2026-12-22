@@ -607,7 +607,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res_net = client.get("/api/network")
         assert res_net.status_code == 200
         net = res_net.get_json()
-        assert net["ok"] is True and "primary_url" in net and "mdns_url" in net
+        assert net["ok"] is True and "primary_url" in net and "mdns_url" in net and isinstance(net["profiles"], list)
 
         # 3. Telemetry & 5-stage diagnostics
         res = client.get("/api/telemetry")
@@ -652,9 +652,10 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.post("/api/operators/whitelist", json={"whitelist_only": False})
         assert res.status_code == 200 and res.get_json()["whitelist_only"] is False
 
-        # 7. Mode switching, manual seq drop, Turn Calibration & Poweroff STOP guard
+        # 7. Mode switching, manual seq drop, Turn Calibration & Poweroff/NetSwitch STOP guards
         assert client.post("/api/mode", json={"mode": "MANUAL"}).get_json()["mode"] == "MANUAL"
         assert client.post("/api/system/poweroff").status_code == 409
+        assert client.post("/api/network/switch", json={"profile": "cartap"}).status_code == 409
         r_seq1 = client.post("/api/manual", json={"x": 0.2, "y": 0.5, "max_pwm": 150, "seq": 10})
         assert r_seq1.status_code == 200 and r_seq1.get_json()["dropped"] is False
         r_stale = client.post("/api/manual", json={"x": 0.0, "y": 0.0, "max_pwm": 150, "seq": 5})
@@ -662,6 +663,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         assert client.post("/api/calibrate_turn/start").get_json()["turn_calibration"]["active"] is True
         assert client.post("/api/calibrate_turn/cancel").get_json()["turn_calibration"]["active"] is False
         assert client.post("/api/mode", json={"mode": "STOP"}).get_json()["mode"] == "STOP"
+        assert client.post("/api/network/switch", json={"profile": ";rm -rf /"}).status_code == 400
 
         # 8. Validation, optional CART_ADMIN_PIN & CSRF protection checks
         assert client.post("/api/operators/scan", json={"name": "Test", "duration_s": "bad"}).status_code == 400

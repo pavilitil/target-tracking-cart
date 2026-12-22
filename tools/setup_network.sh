@@ -19,6 +19,9 @@ fi
 AP_SSID="${AP_SSID:-CART-AP}"
 AP_CON="cartap"
 AP_IP="192.168.4.1/24"
+AP_PRIO="${CART_AP_PRIORITY:-80}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET_USER="${SUDO_USER:-pi}"
 
 AP_PASS="${CART_AP_PASSWORD:-}"
 if [[ -z "$AP_PASS" ]]; then
@@ -47,7 +50,7 @@ if nmcli -t -f NAME con show | grep -Fxq "$AP_CON"; then
   nmcli con delete "$AP_CON"
 fi
 
-echo "Creating AP profile '$AP_CON' (SSID=${AP_SSID}, ${AP_IP}, priority 10) — NOT activating now..."
+echo "Creating AP profile '$AP_CON' (SSID=${AP_SSID}, ${AP_IP}, priority ${AP_PRIO}) — NOT activating now..."
 nmcli con add \
   type wifi \
   ifname wlan0 \
@@ -61,7 +64,21 @@ nmcli con add \
   wifi-sec.psk "$AP_PASS" \
   ipv4.method shared \
   ipv4.addresses "$AP_IP" \
-  connection.autoconnect-priority 10
+  connection.autoconnect-priority "$AP_PRIO"
+
+if [[ -f "$SCRIPT_DIR/cart-net-switch" ]]; then
+  echo "Installing /usr/local/sbin/cart-net-switch + narrow sudoers rule for Web UI switching..."
+  install -m 0755 -o root -g root "$SCRIPT_DIR/cart-net-switch" /usr/local/sbin/cart-net-switch
+  SUDOERS_TMP="$(mktemp)"
+  cat > "$SUDOERS_TMP" <<EOF
+# Allow Target Tracking Cart Web UI to switch between saved Wi-Fi / CART-AP profiles
+${TARGET_USER} ALL=(root) NOPASSWD: /usr/local/sbin/cart-net-switch *
+EOF
+  chmod 0440 "$SUDOERS_TMP"
+  visudo -cf "$SUDOERS_TMP"
+  install -m 0440 "$SUDOERS_TMP" /etc/sudoers.d/robot-cart-net-switch
+  rm -f "$SUDOERS_TMP"
+fi
 
 echo "Setting hostname to 'cart', enabling avahi-daemon (cart.local), and adding AP DNS entry..."
 hostnamectl set-hostname cart

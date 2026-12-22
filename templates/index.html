@@ -673,6 +673,11 @@
               <div class="bypass-sub" id="net-mode-label">Режим: визначення...</div>
               <div class="mono-small" id="net-primary-url">http://192.168.4.1/</div>
               <div class="muted-small" id="net-alt-urls">mDNS: http://cart.local/</div>
+              <div class="net-switch-row">
+                <button type="button" class="btn-outline-sm" onclick="switchNetworkProfile('cartap')">Увімкнути CART-AP</button>
+                <select id="net-profile-select" class="text-input" style="max-width:200px; padding:6px 8px;"></select>
+                <button type="button" class="btn-outline-sm" onclick="switchSelectedNetwork()">Перемкнути Wi-Fi</button>
+              </div>
             </div>
             <canvas id="network-qr-canvas" width="145" height="145" aria-label="QR-код адреси візка"></canvas>
           </div>
