@@ -10,19 +10,36 @@ Test suites (run as a script; no hardware needed):
   7. MANUAL mode front/rear clamp, bench bypass, motor trim/inversion
   8. Flask UI, PWA manifest, REST endpoints
   9. follow-v2 geometry, curve steering, closed-loop stability, and LOOK search
+ 10. Fail-safe behaviour with a fake ESP32: loop crash/hang, bypass in AUTO, USB replug, reboot
+ 11. Follow loop on the geometry of the real cart (0.14 m, +20 deg, 36 deg) with lost echoes
+ 12. ESP32 firmware compiled for the PC (skipped without a C++ compiler)
 """
 
 from collections import deque
+import atexit
 import json
 import math
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
+
+# Never touch the cart's own settings, operators, camera or PIN: set before the project imports
+_TEST_DIR = tempfile.mkdtemp(prefix="cart_test_")
+atexit.register(shutil.rmtree, _TEST_DIR, ignore_errors=True)
+os.environ["CART_SETTINGS_FILE"] = os.path.join(_TEST_DIR, "settings.json")
+os.environ["CART_OPERATORS_FILE"] = os.path.join(_TEST_DIR, "operators.json")
+os.environ["CART_FORCE_DEMO_CAMERA"] = "1"
+os.environ.pop("CART_ADMIN_PIN", None)
+
 import cv2
 import numpy as np
 
-from config import CartConfig
+from config import CONFIG, CartConfig
 from pid_controller import DualPIDCartController
+import uart_comm
 from uart_comm import UARTBridge
 from vision_tracker import (
     AlphaBetaFilter1D,
@@ -132,7 +149,7 @@ def test_1_dual_pid_fused_us_and_360_safety():
     )
     assert m_cl["distance_source"] == "CAMERA", f"Far US reading must not override close camera target: {m_cl}"
     assert l_cl <= 0 and r_cl <= 0, f"Cart must not accelerate forward into close person: L={l_cl}, R={r_cl}"
-    # 1i. In-place pivot (100% outer with 4WD assist when full-power mode is on) + proportional mode check
+    # 1i. In-place pivot at the calibrated turn PWM
     ctrl_turn = DualPIDCartController(CartConfig())
     for step in range(20):
         l_t, r_t, m_t = ctrl_turn.compute_auto_command(
@@ -140,12 +157,33 @@ def test_1_dual_pid_fused_us_and_360_safety():
             sensors_cm=(130, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
             distance_m=1.25, bearing_deg=20.0, distance_source="GROUND"
         )
-    assert l_t == 255 and r_t < 0 and ctrl_turn.status_reason == "PIVOT_TO_TARGET", (
+    assert l_t == 255 and r_t == -255 and ctrl_turn.status_reason == "PIVOT_TO_TARGET", (
         f"Expected 100% 4WD right pivot: L={l_t}, R={r_t}, reason={ctrl_turn.status_reason}, m={m_t}"
     )
 
-    # Curve steering while moving must keep outer at 100% (255) and NOT reverse inner track
-    ctrl_curve = DualPIDCartController(CartConfig())
+    # The burst ends by itself and is followed by a standstill, even with a frozen bearing
+    reasons = []
+    for step in range(20, 60):
+        l_t, r_t, _ = ctrl_turn.compute_auto_command(
+            detected=True, cx=540, cy=240, box_height=280,
+            sensors_cm=(130, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
+            distance_m=1.25, bearing_deg=20.0, distance_source="GROUND"
+        )
+        reasons.append((ctrl_turn.status_reason, l_t, r_t))
+    assert ("PIVOT_SETTLE", 0, 0) in reasons, f"Pivot never paused: {reasons}"
+
+    # Below the 13 deg threshold a standing cart does not twitch
+    ctrl_small = DualPIDCartController(CartConfig())
+    for step in range(20):
+        l_s, r_s, _ = ctrl_small.compute_auto_command(
+            detected=True, cx=430, cy=240, box_height=280,
+            sensors_cm=(130, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
+            distance_m=1.25, bearing_deg=11.0, distance_source="GROUND"
+        )
+        assert l_s == 0 and r_s == 0
+
+    # Full-power option: outer track 100% (255), inner track slows down but does not reverse
+    ctrl_curve = DualPIDCartController(CartConfig(ai_full_power_mode=True))
     for step in range(15):
         l_cv, r_cv, _ = ctrl_curve.compute_auto_command(
             detected=True, cx=520, cy=240, box_height=180,
@@ -154,14 +192,16 @@ def test_1_dual_pid_fused_us_and_360_safety():
         )
     assert l_cv == 255 and 0 <= r_cv < l_cv, f"Outer must be 255 and inner >= 0: L={l_cv}, R={r_cv}"
 
-    ctrl_mid = DualPIDCartController(CartConfig(ai_full_power_mode=False))
+    # Default: speed grows with distance and starts at drive_min_pwm
+    assert CartConfig().ai_full_power_mode is False
+    ctrl_mid = DualPIDCartController(CartConfig())
     for step in range(10):
         l_m, r_m, _ = ctrl_mid.compute_auto_command(
             detected=True, cx=320, cy=240, box_height=230,
             sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
             distance_m=1.60, v_distance_mps=0.0, distance_source="GROUND"
         )
-    assert 60 <= l_m <= 160 and l_m == r_m, f"Expected proportional mid speed when full_power off: L={l_m}, R={r_m}"
+    assert 95 <= l_m <= 160 and l_m == r_m, f"Expected proportional mid speed: L={l_m}, R={r_m}"
 
     ctrl_fwd = DualPIDCartController(CartConfig())
     for step in range(15):
@@ -170,8 +210,16 @@ def test_1_dual_pid_fused_us_and_360_safety():
             sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
             distance_m=2.20, v_distance_mps=0.0, distance_source="GROUND"
         )
-    assert l_f == 255 and r_f == 255, f"Expected saturated forward drive at 2.20m: L={l_f}, R={r_f}"
-    print("[PASS] 1/8 PID, FUSED_US, front/rear stop, TTC, crouch, occlusion.")
+    assert l_f == r_f and l_f > l_m + 50, f"Expected fast forward drive at 2.20m: L={l_f}, R={r_f}"
+    # The distance does not shrink (heavy cart, faster operator) -> more PWM is added
+    for step in range(15, 75):
+        l_b, r_b, _ = ctrl_fwd.compute_auto_command(
+            detected=True, cx=320, cy=240, box_height=160,
+            sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
+            distance_m=2.20, v_distance_mps=0.0, distance_source="GROUND"
+        )
+    assert l_b == 255 and r_b == 255, f"Expected the drive boost to reach 255: L={l_b}, R={r_b}"
+    print("[PASS] 1/12 PID, FUSED_US, front/rear stop, TTC, crouch, occlusion.")
 
 
 # Suite 2: Stepped LOOK search (with optional PASS_CORNER) -> TARGET_LOST
@@ -260,7 +308,7 @@ def test_2_corridor_pass_corner_and_search_pivot():
         sensors_cm=(200, 200, 15, 100), now=401.2
     )
     assert l_blk == 0 and r_blk == 0 and "BLOCKED_SIDE" in ctrl3.status_reason
-    print("[PASS] 2/8 PASS_CORNER -> stepped LOOK search -> TARGET_LOST.")
+    print("[PASS] 2/12 PASS_CORNER -> stepped LOOK search -> TARGET_LOST.")
 
 
 # Suite 3: Alpha-beta filter, NCNN priority, OpenMP, SLEEP_IDLE/ECO_IDLE
@@ -301,7 +349,7 @@ def test_3_alpha_beta_ncnn_and_thermal_sleep():
             assert state == "ECO_IDLE" and abs(fps - 0.8) < 0.01
         finally:
             tracker.stop()
-    print("[PASS] 3/8 OpenMP wait policy, alpha-beta filter, NCNN priority, SLEEP_IDLE/ECO_IDLE.")
+    print("[PASS] 3/12 OpenMP wait policy, alpha-beta filter, NCNN priority, SLEEP_IDLE/ECO_IDLE.")
 
 
 # Suite 4: Operator scan, operators.json, whitelist
@@ -355,7 +403,7 @@ def test_4_operator_360_reid_scanner_and_whitelist():
             assert tracker.operator_db.count() == 0
         finally:
             tracker.stop()
-    print("[PASS] 4/8 Operator scan, operators.json persistence, whitelist.")
+    print("[PASS] 4/12 Operator scan, operators.json persistence, whitelist.")
 
 
 # Suite 5: UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX
@@ -425,14 +473,14 @@ def test_5_uart_protocol_and_sensor_bypass():
     t_hw = bridge_hw.get_telemetry()
     assert t_hw["simulation"] is False and t_hw["esp_state"] == "ESP_DISCONNECTED"
     assert bridge_hw.get_sensors_tuple() == (0, 0, 0, 0)
-    print("[PASS] 5/8 UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX, ESP_DISCONNECTED.")
+    print("[PASS] 5/12 UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX, ESP_DISCONNECTED.")
 
 
 # Suite 6: Settings persistence, validation, reset_to_defaults()
-def test_6_31_settings_persistence_and_reset():
+def test_6_settings_persistence_and_reset():
     cfg = CartConfig()
     all_settings = cfg.settings_dict()
-    assert len(all_settings) == 37, f"Expected 37 persisted settings, got {len(all_settings)}"
+    assert len(all_settings) == 38, f"Expected 38 persisted settings, got {len(all_settings)}"
 
     clean, errors = CartConfig.validate_settings({
         "yolo_conf_threshold": "0,55",
@@ -466,11 +514,39 @@ def test_6_31_settings_persistence_and_reset():
         assert cfg2.corner_search_enabled is False
         assert cfg2.invert_left_motor is True
 
-        # Reset all 31 settings back to defaults (invert_left/right_motor default False; ESP32 handles inversion)
+        # Reset all settings back to defaults (invert_left/right_motor default False; ESP32 handles inversion)
         assert cfg2.reset_to_defaults(spath, save=True) is True
         assert cfg2.invert_left_motor is False and cfg2.invert_right_motor is False
         assert cfg2.settings_dict() == CartConfig.default_settings_dict()
-    print("[PASS] 6/8 Settings validation, JSON persistence, reset_to_defaults().")
+
+        # A settings.json of the previous version (real values of the cart) is migrated exactly once
+        old_file = os.path.join(td, "live.json")
+        live = {
+            **CartConfig.default_settings_dict(),
+            "obstacle_stop_cm": 15, "obstacle_slow_cm": 40, "ai_full_power_mode": True,
+            "pivot_threshold_deg": 8.0, "steer_deadband_deg": 1.0, "corner_search_enabled": True,
+            "camera_height_m": 0.14, "camera_pitch_deg": 20.0, "camera_hfov_deg": 36.0,
+            "follow_distance_m": 1.0, "motor_trim": 0.05, "turn_min_pwm": 230,
+        }
+        del live["drive_min_pwm"]
+        with open(old_file, "w", encoding="utf-8") as fh:
+            json.dump(live, fh)
+        cfg3 = CartConfig()
+        assert cfg3.load_from_json(old_file) is True
+        assert (cfg3.obstacle_stop_cm, cfg3.obstacle_slow_cm) == (35, 75)
+        assert cfg3.ai_full_power_mode is False and cfg3.corner_search_enabled is False
+        assert cfg3.pivot_threshold_deg == 13.0 and cfg3.drive_min_pwm == 95
+        assert (cfg3.camera_height_m, cfg3.camera_pitch_deg, cfg3.camera_hfov_deg) == (0.14, 20.0, 36.0)
+        assert (cfg3.follow_distance_m, cfg3.motor_trim, cfg3.turn_min_pwm) == (1.0, 0.05, 230)
+        with open(old_file + ".v1.bak", encoding="utf-8") as fh:
+            assert json.load(fh) == live
+        # Later choices of the user are left alone
+        cfg3.obstacle_stop_cm = 25
+        cfg3.save_to_json(old_file)
+        cfg4 = CartConfig()
+        cfg4.load_from_json(old_file)
+        assert cfg4.obstacle_stop_cm == 25
+    print("[PASS] 6/12 Settings validation, JSON persistence, reset_to_defaults().")
 
 
 # Suite 7: MANUAL front/rear clamp, bench bypass, calibration
@@ -570,7 +646,7 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
         sup.pid.update_gains(**orig)
         sup.cfg.allow_simulation = orig_allow_sim
         sup.uart._try_connect = orig_try_connect
-    print("[PASS] 7/8 MANUAL front/rear clamp, slowdown, hysteresis, bypass, calibration.")
+    print("[PASS] 7/12 MANUAL front/rear clamp, slowdown, hysteresis, bypass, calibration.")
 
 
 # Suite 8: Flask UI, PWA manifest, REST endpoints
@@ -613,7 +689,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/api/telemetry")
         assert res.status_code == 200
         telem = res.get_json()
-        assert len(telem["settings"]) == 37
+        assert len(telem["settings"]) == 38
         assert "d1_front" in telem["sensors"] and "d2_rear" in telem["sensors"]
         assert "distance_confidence" in telem["vision"] and "bearing_deg" in telem["vision"]
         assert "turn_calibration" in telem
@@ -658,12 +734,20 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         assert client.post("/api/network/switch", json={"profile": "cartap"}).status_code == 409
         r_seq1 = client.post("/api/manual", json={"x": 0.2, "y": 0.5, "max_pwm": 150, "seq": 10})
         assert r_seq1.status_code == 200 and r_seq1.get_json()["dropped"] is False
-        r_stale = client.post("/api/manual", json={"x": 0.0, "y": 0.0, "max_pwm": 150, "seq": 5})
-        assert r_stale.status_code == 200 and r_stale.get_json()["dropped"] is True
+        def manual(**body):
+            return client.post("/api/manual", json={"max_pwm": 150, **body}).get_json()["dropped"]
+
+        assert manual(x=0.2, y=0.5, seq=5) is True, "A late packet must be dropped"
+        assert manual(x=0.0, y=0.0, seq=5) is False, "A stop vector must never be dropped"
+        assert manual(x=0.2, y=0.5, seq=9) is True, "A late stop must not reopen the counter"
+        assert manual(x=0.2, y=0.5, seq=1, sid="page-2") is False, "Joystick dead after page reload"
+        assert manual(x=0.2, y=0.5, seq=1, sid="page-2") is True
         assert client.post("/api/calibrate_turn/start").get_json()["turn_calibration"]["active"] is True
         assert client.post("/api/calibrate_turn/cancel").get_json()["turn_calibration"]["active"] is False
         assert client.post("/api/mode", json={"mode": "STOP"}).get_json()["mode"] == "STOP"
         assert client.post("/api/network/switch", json={"profile": ";rm -rf /"}).status_code == 400
+        assert client.post("/api/network/switch", json={"profile": "--confirm"}).status_code == 400
+        assert client.get("/api/esp32/flash").get_json()["flashing"] is False
 
         # 8. Validation, optional CART_ADMIN_PIN & CSRF protection checks
         assert client.post("/api/operators/scan", json={"name": "Test", "duration_s": "bad"}).status_code == 400
@@ -674,6 +758,21 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
             os.environ["CART_ADMIN_PIN"] = "4321"
             assert client.post("/api/sensor_bypass", json={"bypass": True}).status_code == 403
             assert client.post("/api/sensor_bypass", json={"bypass": False}, headers={"X-Cart-Pin": "4321"}).status_code == 200
+            # Everything that starts motion or changes who is followed needs the PIN, STOP never does
+            for path, body in (
+                ("/api/mode", {"mode": "AUTO"}),
+                ("/api/mode", {"mode": "MANUAL"}),
+                ("/api/manual", {"x": 0.0, "y": 1.0}),
+                ("/api/calibrate_turn/start", {}),
+                ("/api/calibrate_distance", {}),
+                ("/api/target_lock", {"lock": True}),
+                ("/api/operators/scan", {"name": "X"}),
+                ("/api/operators/whitelist", {"whitelist_only": False}),
+            ):
+                assert client.post(path, json=body).status_code == 403, f"{path} {body} works without PIN"
+            assert client.delete("/api/operators/none").status_code == 403
+            assert client.post("/api/mode", json={"mode": "STOP"}).status_code == 200
+            assert client.post("/api/manual", json={"x": 0.0, "y": 0.0}).status_code == 200
         finally:
             if orig_pin is None:
                 os.environ.pop("CART_ADMIN_PIN", None)
@@ -689,7 +788,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         sup.cfg.save_to_json()
         sup.stop()
         sup.uart._try_connect = orig_try_connect
-    print("[PASS] 8/8 Flask UI, PWA manifest, REST endpoints.")
+    print("[PASS] 8/12 Flask UI, PWA manifest, REST endpoints.")
 
 
 def test_9_follow_v2_geometry_steering_and_look_search():
@@ -795,7 +894,7 @@ def test_9_follow_v2_geometry_steering_and_look_search():
             l_out, r_out, _ = sim_ctrl.compute_auto_command(
                 detected=True, cx=cx_delayed, cy=240, box_height=200,
                 sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0,
-                now=t, distance_m=1.80, bearing_deg=err_delayed, distance_source="GROUND"
+                now=t, distance_m=1.80, bearing_deg=err_delayed, distance_source="GROUND",
             )
             cmd_l, cmd_r = float(l_out), float(r_out)
         if t - last_uart >= uart_period - 1e-9:
@@ -873,19 +972,261 @@ def test_9_follow_v2_geometry_steering_and_look_search():
         f"VisualYawEstimator error >15%: got {measured_deg:.3f}°, expected {expected_deg:.3f}°"
     )
     print(
-        f"[PASS] 9/9 follow-v2 geometry, curve steering, closed-loop ({final_err:+.2f}°, {zero_crossings}x), "
+        f"[PASS] 9/12 follow-v2 geometry, curve steering, closed-loop ({final_err:+.2f}°, {zero_crossings}x), "
         f"LOOK ({max_look_deg:.0f}°), VisualYaw ({measured_deg:.2f}° vs {expected_deg:.2f}°)."
     )
 
 
+class FakeEsp32:
+    """Serial port with a minimal ESP32 v2 behind it. Records everything the RPi sends."""
+
+    path = os.path.join(_TEST_DIR, "ttyFAKE")
+    plugged = False
+    received: list = []
+    line_state_at_open: tuple = ()
+    thresholds = (35, 42, 38, 400)
+
+    def __init__(self, *_args, **_kwargs) -> None:
+        self.port = None
+        self.baudrate = self.timeout = self.write_timeout = None
+        self.dtr = self.rts = True
+        self._rx = b""
+
+    @classmethod
+    def info(cls) -> bytes:
+        return "<INFO,FW=2.0.1,STOP={},REL={},MINPWM={},WD={}>\n".format(*cls.thresholds).encode()
+
+    def open(self) -> None:
+        # Real ports (/dev/ttyUSB0 of a running cart) are never opened by the tests
+        if self.port != self.path or not type(self).plugged:
+            raise OSError("no such device")
+        type(self).line_state_at_open = (self.dtr, self.rts)
+
+    def reset_input_buffer(self) -> None:
+        self._rx = b""
+
+    def write(self, data: bytes) -> int:
+        if not type(self).plugged:
+            raise OSError("device disconnected")
+        frame = data.decode().strip()
+        type(self).received.append((time.monotonic(), frame))
+        if frame.startswith("<CFG,"):
+            v = [int(x) for x in frame[5:-1].split(",")]
+            type(self).thresholds = (v[0], v[1], v[2], v[6])
+            self._rx += ("<CFGACK," + ",".join(map(str, v)) + ">\n").encode()
+        elif frame.startswith("<GETINFO"):
+            self._rx += self.info()
+        elif frame.startswith("<CMD"):
+            self._rx += b"<STAT,200,200,200,200,OK>\n"
+        return len(data)
+
+    @property
+    def in_waiting(self) -> int:
+        if not type(self).plugged:
+            raise OSError("device disconnected")
+        return len(self._rx)
+
+    def read(self, n: int) -> bytes:
+        data, self._rx = self._rx[:n], self._rx[n:]
+        return data
+
+    def close(self) -> None:
+        pass
+
+
+uart_comm.serial.Serial = FakeEsp32
+
+
+def _wait(condition, timeout_s: float = 3.0) -> bool:
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _last_cmd() -> str:
+    return next((f for _, f in reversed(FakeEsp32.received) if f.startswith("<CMD")), "")
+
+
+def test_10_fail_safe_with_fake_esp32():
+    import app
+
+    open(FakeEsp32.path, "w").close()
+    FakeEsp32.plugged = True
+    cfg = app.CONFIG
+    saved = (cfg.serial_port, cfg.allow_simulation)
+    cfg.serial_port, cfg.allow_simulation = FakeEsp32.path, "never"
+    sup = app.RobotCartSupervisor()
+    try:
+        sup.start()
+        uart = sup.uart
+
+        # Connection: no reset of the board, thresholds are sent and confirmed
+        assert _wait(lambda: uart.get_telemetry()["cfg_sync_status"] == "SYNCED"), uart.get_telemetry()
+        assert FakeEsp32.line_state_at_open == (False, False), "DTR/RTS would reset the ESP32 on connect"
+        assert FakeEsp32.thresholds == (cfg.obstacle_stop_cm, cfg.obstacle_stop_cm + 7, cfg.min_effective_pwm, 400)
+
+        # ESP32 reboot: it is back on its own thresholds and gets ours again
+        FakeEsp32.thresholds = (20, 27, 38, 400)
+        uart._parse_line(FakeEsp32.info().decode().strip())
+        assert _wait(lambda: FakeEsp32.thresholds[0] == cfg.obstacle_stop_cm), "No config after ESP32 reboot"
+        # An answer with other numbers does not count as confirmed
+        uart._cfg_synced = False
+        uart._parse_line("<CFGACK,10,17,38,6,39,45,400>")
+        assert uart._cfg_synced is False
+        assert _wait(lambda: uart.sync_esp32_config())
+
+        def drive():
+            sup.set_manual_vector(0.0, 1.0, max_pwm=150)
+            return _last_cmd() not in ("", "<CMD,0,0>")
+
+        # The control loop crashes: the cart stops and stays stopped
+        sup.set_mode("MANUAL")
+        assert _wait(drive), "Fake cart does not drive"
+        real_read = sup.camera.read_frame
+        sup.camera.read_frame = lambda: 1 / 0
+        assert _wait(lambda: sup.mode == "STOP" and _last_cmd() == "<CMD,0,0>", 1.0)
+        assert sup.pid.status_reason == "CONTROL_LOOP_ERROR"
+        sup.camera.read_frame = real_read
+        time.sleep(0.15)
+        assert sup._thread.is_alive() and sup.mode == "STOP"
+
+        # The control loop hangs: the last command expires by itself
+        sup.set_mode("MANUAL")
+        assert _wait(drive)
+        sup.camera.read_frame = lambda: (time.sleep(1.2), real_read())[1]
+        assert _wait(lambda: _last_cmd() == "<CMD,0,0>", 1.0), "A hung control loop keeps the motors on"
+        sup.camera.read_frame = real_read
+        time.sleep(1.3)
+
+        # USB unplugged and plugged back: no motion without a new command of the operator
+        sup.set_mode("MANUAL")
+        assert _wait(drive)
+        FakeEsp32.plugged = False
+        assert _wait(lambda: sup.mode == "STOP", 1.5), "USB loss must end MANUAL"
+        assert uart.get_sensors_tuple() == (0, 0, 0, 0) and uart.is_simulation_mode() is False
+        FakeEsp32.received.clear()
+        FakeEsp32.plugged = True
+        assert _wait(lambda: len(FakeEsp32.received) > 5, 5.0), "No automatic reconnect"
+        assert all(f == "<CMD,0,0>" for _, f in FakeEsp32.received if f.startswith("<CMD"))
+
+        # Sensor bypass is a bench feature: never in AUTO, off after STOP
+        sup.set_mode("MANUAL")
+        assert sup.set_sensor_bypass(True) is True
+        sup.set_mode("STOP")
+        assert uart.is_sensor_bypass() is False
+        assert sup.set_sensor_bypass(True) is True
+        sup.set_mode("AUTO")
+        assert uart.is_sensor_bypass() is False
+        assert sup.set_sensor_bypass(True) is False and uart.is_sensor_bypass() is False
+        uart.set_sensor_bypass(True)
+        assert _wait(lambda: not uart.is_sensor_bypass(), 0.5), "Bypass survives in AUTO"
+
+        sup.set_mode("MANUAL")
+        assert sup.set_sensor_bypass(True) is True and 55.0 < sup.get_bypass_remaining_s() <= 60.0
+        sup._bypass_deadline = time.monotonic() + 0.1
+        assert _wait(lambda: not uart.is_sensor_bypass(), 1.0), "Bypass does not end by itself"
+        sup.set_mode("AUTO")
+
+        # Real ESP32 without a real camera: AUTO must not chase the demo figure
+        assert _wait(lambda: sup.pid.status_reason == "CAMERA_FAULT_LOCKOUT", 1.0)
+        assert _last_cmd() == "<CMD,0,0>"
+
+        # The port can be released for flashing and taken back
+        sup.set_mode("STOP")
+        uart.suspend()
+        time.sleep(0.1)
+        assert uart.reconnect() is False
+        assert uart.resume() is True
+    finally:
+        sup.stop()
+        FakeEsp32.plugged = False
+        cfg.serial_port, cfg.allow_simulation = saved
+    print("[PASS] 10/12 Fail-safe: loop crash/hang, USB replug, ESP32 reboot, bypass in AUTO, flashing.")
+
+
+def test_11_follow_on_real_cart_geometry():
+    from tools.follow_sim import CART_LEVEL, CART_NOW, simulate
+
+    for camera in (CART_NOW, CART_LEVEL):
+        for missed in (0.05, 0.30):
+            for seed in (1, 2):
+                case = f"pitch {camera['camera_pitch_deg']}, lost echoes {missed:.0%}, seed {seed}"
+                r = simulate("stand", camera, missed_echo=missed, seed=seed)
+                assert r["starts"] == 0, f"Cart twitches in front of a standing person ({case}): {r}"
+                assert r["min_distance"] > 0.95, f"Cart creeps towards a standing person ({case}): {r}"
+                r = simulate("walk", camera, missed_echo=missed, seed=seed)
+                assert r["min_distance"] > 0.85 and r["max_distance"] < 1.9, f"Bad following ({case}): {r}"
+                assert r["starts"] <= 6, f"Jerky following ({case}): {r}"
+                r = simulate("side", camera, missed_echo=missed, seed=seed)
+                assert r["reversals"] <= 1 and abs(r["end_bearing"]) < 13, f"Oscillates after a side step ({case}): {r}"
+        r = simulate("leave", camera, seed=3)
+        assert abs(r["end_bearing"]) < 13 and r["end_distance"] < 1.6, f"Person who walked out was not found: {r}"
+    # Lighter and heavier turning than assumed
+    for breakaway, efficiency in ((140, 0.9), (235, 0.4)):
+        r = simulate("side", CART_NOW, seed=5, pivot_breakaway_pwm=breakaway, pivot_efficiency=efficiency)
+        assert r["reversals"] <= 1 and abs(r["end_bearing"]) < 13, f"Pivot {breakaway}/{efficiency}: {r}"
+    # Wheels that cannot turn the cart: short attempts with long breaks instead of a stalled motor
+    ctrl = DualPIDCartController(CartConfig(corner_search_enabled=False))
+    powered = 0
+    for step in range(600):
+        l_pwm, r_pwm, _ = ctrl.compute_auto_command(
+            detected=True, cx=540, cy=240, box_height=280, sensors_cm=(130, 200, 150, 150),
+            vx=0.0, v_box_height=0.0, now=2000.0 + step / 30.0, distance_m=1.25, bearing_deg=20.0,
+            distance_source="GROUND", visual_yaw_deg=0.0, visual_yaw_response=0.5,
+        )
+        powered += int(l_pwm != 0 or r_pwm != 0)
+    assert 0 < powered < 330, f"Stalled pivot is powered {powered / 6:.0f}% of the time"
+    print("[PASS] 11/12 Follow loop at 0.14 m / +20 deg / 36 deg: standing, walking, side step, search.")
+
+
+def test_12_esp32_firmware_on_pc() -> bool:
+    root = os.path.dirname(os.path.abspath(__file__))
+    host = os.path.join(root, "esp32_firmware", "host_test")
+    custom = os.environ.get("CART_CXX")
+    if custom:
+        compiler = custom.split("|")
+    else:
+        found = shutil.which("g++") or shutil.which("clang++")
+        if not found:
+            print("[SKIP] 12/12 ESP32 firmware on the PC: no g++/clang++ (sudo apt install g++).")
+            return False
+        compiler = [found]
+    exe = os.path.join(_TEST_DIR, "fw_test.exe")
+    subprocess.run(
+        [*compiler, "-std=c++17", "-O1", "-w", "-I", host, os.path.join(host, "test_firmware.cpp"), "-o", exe],
+        check=True,
+        timeout=300,
+    )
+    result = subprocess.run([exe], capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, "Firmware test failed:\n" + result.stdout[-3000:]
+    print("[PASS] 12/12 ESP32 firmware on the PC: interlocks, watchdog, bypass, CFG, lost echoes.")
+    return True
+
+
+SUITES = [
+    test_1_dual_pid_fused_us_and_360_safety,
+    test_2_corridor_pass_corner_and_search_pivot,
+    test_3_alpha_beta_ncnn_and_thermal_sleep,
+    test_4_operator_360_reid_scanner_and_whitelist,
+    test_5_uart_protocol_and_sensor_bypass,
+    test_6_settings_persistence_and_reset,
+    test_7_manual_360_clamp_bypass_and_motor_calibration,
+    test_8_flask_web_ui_pwa_and_all_api_endpoints,
+    test_9_follow_v2_geometry_steering_and_look_search,
+    test_10_fail_safe_with_fake_esp32,
+    test_11_follow_on_real_cart_geometry,
+    test_12_esp32_firmware_on_pc,
+]
+
+
 if __name__ == "__main__":
-    test_1_dual_pid_fused_us_and_360_safety()
-    test_2_corridor_pass_corner_and_search_pivot()
-    test_3_alpha_beta_ncnn_and_thermal_sleep()
-    test_4_operator_360_reid_scanner_and_whitelist()
-    test_5_uart_protocol_and_sensor_bypass()
-    test_6_31_settings_persistence_and_reset()
-    test_7_manual_360_clamp_bypass_and_motor_calibration()
-    test_8_flask_web_ui_pwa_and_all_api_endpoints()
-    test_9_follow_v2_geometry_steering_and_look_search()
-    print("\nALL 9 TEST SUITES PASSED SUCCESSFULLY!")
+    # A robot-cart.service may be running: no NCNN model next to it, no real serial port
+    CONFIG.preferred_detector = "demo"
+    # `test_system.py 5 10` runs only these suites
+    chosen = [int(a) for a in sys.argv[1:]] or list(range(1, len(SUITES) + 1))
+    skipped = sum(SUITES[n - 1]() is False for n in chosen)
+    count = f"{len(chosen) - skipped} TEST SUITES" + (f" ({skipped} skipped)" if skipped else "")
+    print(f"\n{'ALL ' if len(chosen) == len(SUITES) and not skipped else ''}{count} PASSED SUCCESSFULLY!")
