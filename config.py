@@ -138,6 +138,7 @@ class CartConfig:
     serial_timeout_s: float = 0.05
     uart_tx_rate_hz: int = 25           # Send <CMD,L,R[,1]> every 40 ms (well inside 400ms watchdog)
     uart_rx_timeout_s: float = 0.60     # RPi-side stale ESP32 telemetry timeout
+    allow_simulation: str = "auto"      # "auto" (off on Raspberry Pi) | "always" | "never"
 
     # --- Ultrasonic safety thresholds (D1 Front, D2 Rear, D3 Left, D4 Right) ---
     obstacle_stop_cm: int = 35          # Hard stop forward (D1 < 35) & reverse (D2 < 35)

@@ -360,7 +360,7 @@ def test_4_operator_360_reid_scanner_and_whitelist():
 
 # Suite 5: UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX
 def test_5_uart_protocol_and_sensor_bypass():
-    cfg = CartConfig()
+    cfg = CartConfig(allow_simulation="always")
     bridge = UARTBridge(cfg)
 
     assert bridge.is_sensor_bypass() is False, "Sensor bypass MUST default to False!"
@@ -419,7 +419,13 @@ def test_5_uart_protocol_and_sensor_bypass():
     assert bridge._ser is new_ser and bridge._connected is True and not new_ser.closed
     bridge._close_serial(expected_ser=new_ser)
     assert bridge._ser is None and bridge.is_simulation_mode() is True and new_ser.closed
-    print("[PASS] 5/8 UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX.")
+
+    # Real-RPi fail-safe: allow_simulation="never" stays ESP_DISCONNECTED with zeroed sensors
+    bridge_hw = UARTBridge(CartConfig(allow_simulation="never"))
+    t_hw = bridge_hw.get_telemetry()
+    assert t_hw["simulation"] is False and t_hw["esp_state"] == "ESP_DISCONNECTED"
+    assert bridge_hw.get_sensors_tuple() == (0, 0, 0, 0)
+    print("[PASS] 5/8 UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX, ESP_DISCONNECTED.")
 
 
 # Suite 6: Settings persistence, validation, reset_to_defaults()
@@ -474,6 +480,8 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
     sup = cart_app.supervisor
     # SAFETY: Never open physical /dev/ttyUSB0 or spin real wheels during unit tests!
     orig_try_connect = sup.uart._try_connect
+    orig_allow_sim = sup.cfg.allow_simulation
+    sup.cfg.allow_simulation = "always"
     sup.uart._close_serial()
     sup.uart._try_connect = lambda: False
     sup.start()
@@ -560,6 +568,7 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
         sup.set_mode("STOP")
     finally:
         sup.pid.update_gains(**orig)
+        sup.cfg.allow_simulation = orig_allow_sim
         sup.uart._try_connect = orig_try_connect
     print("[PASS] 7/8 MANUAL front/rear clamp, slowdown, hysteresis, bypass, calibration.")
 
@@ -570,6 +579,8 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
 
     sup = cart_app.supervisor
     orig_try_connect = sup.uart._try_connect
+    orig_allow_sim = sup.cfg.allow_simulation
+    sup.cfg.allow_simulation = "always"
     sup.uart._close_serial()
     sup.uart._try_connect = lambda: False
     sup.start()
@@ -645,6 +656,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
     finally:
         sup.tracker.operator_db.set_whitelist_only(orig_whitelist)
         sup.pid.update_gains(**orig_settings)
+        sup.cfg.allow_simulation = orig_allow_sim
         sup.cfg.save_to_json()
         sup.stop()
         sup.uart._try_connect = orig_try_connect

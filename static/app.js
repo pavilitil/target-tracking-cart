@@ -981,7 +981,11 @@ async function pollTelemetry() {
     document.getElementById("header-subtitle").textContent = formatHeaderSubtitle(d);
     const espBadge = document.getElementById("badge-esp");
     const hDot = document.getElementById("header-dot");
-    if (s.rx_stale || String(s.esp_state).includes("TIMEOUT") || String(s.esp_state).includes("ERR")) {
+    if (s.esp_state === "ESP_DISCONNECTED" || (!s.uart_connected && !s.simulation)) {
+      espBadge.textContent = "ESP32 відключено";
+      espBadge.className = "pill-badge err";
+      hDot.className = "status-dot err";
+    } else if (s.rx_stale || String(s.esp_state).includes("TIMEOUT") || String(s.esp_state).includes("ERR")) {
       espBadge.textContent = "ESP ERR";
       espBadge.className = "pill-badge err";
       hDot.className = "status-dot err";

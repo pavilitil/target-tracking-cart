@@ -21,6 +21,16 @@ from config import CartConfig, CONFIG
 logger = logging.getLogger("UARTBridge")
 
 
+def is_raspberry_pi() -> bool:
+    """Returns True when running on physical Raspberry Pi hardware."""
+    try:
+        with open("/proc/device-tree/model", "rb") as fh:
+            model = fh.read().decode("utf-8", errors="ignore")
+        return "raspberry pi" in model.lower()
+    except Exception:
+        return False
+
+
 class UARTBridge:
     STAT_PATTERN = re.compile(
         r"<STAT,(\d+),(\d+),(\d+),(\d+),([A-Z0-9_]+)>"
@@ -49,13 +59,14 @@ class UARTBridge:
         self._last_tx_frame: str = "<CMD,0,0>"
 
         # Telemetry from ESP32 (or simulator): D1 Front, D2 Rear, D3 Left, D4 Right
-        self._d1_front: int = 145
-        self._d2_rear: int = 150
-        self._d3_left: int = 180
-        self._d4_right: int = 185
-        self._esp_state: str = "SIM_OK"
+        sim_ok = self._simulation_allowed()
+        self._d1_front: int = 145 if sim_ok else 0
+        self._d2_rear: int = 150 if sim_ok else 0
+        self._d3_left: int = 180 if sim_ok else 0
+        self._d4_right: int = 185 if sim_ok else 0
+        self._esp_state: str = "SIM_OK" if sim_ok else "ESP_DISCONNECTED"
         self._connected: bool = False
-        self._simulation_mode: bool = True
+        self._simulation_mode: bool = sim_ok
         self._sim_obstacle_override: Optional[Tuple[int, int, int, int]] = None
         self._last_rx_time: float = 0.0
         self._connect_time: float = 0.0
@@ -69,9 +80,17 @@ class UARTBridge:
         self._esp_cfg_min_pwm: Optional[int] = None
         self._esp_cfg_wd_ms: Optional[int] = None
         self._cfg_synced: bool = False
-        self._cfg_sync_status: str = "SIM"
+        self._cfg_sync_status: str = "SIM" if sim_ok else "DISCONNECTED"
         self._cfg_ack_event = threading.Event()
         self._needs_cfg_sync: bool = False
+
+    def _simulation_allowed(self) -> bool:
+        mode = str(getattr(self.cfg, "allow_simulation", "auto")).strip().lower()
+        if mode == "always":
+            return True
+        if mode == "never":
+            return False
+        return not is_raspberry_pi()
 
     def start(self) -> None:
         if self._running:
@@ -181,11 +200,18 @@ class UARTBridge:
     def get_telemetry(self) -> Dict[str, object]:
         rx_stale = self.is_rx_stale()
         with self._lock:
-            esp_state = "ESP_RX_TIMEOUT" if rx_stale else self._esp_state
-            d1 = 0 if rx_stale else self._d1_front
-            d2 = 0 if rx_stale else self._d2_rear
-            d3 = 0 if rx_stale else self._d3_left
-            d4 = 0 if rx_stale else self._d4_right
+            disconnected_hw = (not self._connected) and (not self._simulation_mode)
+            if disconnected_hw:
+                esp_state = "ESP_DISCONNECTED"
+            elif rx_stale:
+                esp_state = "ESP_RX_TIMEOUT"
+            else:
+                esp_state = self._esp_state
+            zero_sensors = rx_stale or disconnected_hw
+            d1 = 0 if zero_sensors else self._d1_front
+            d2 = 0 if zero_sensors else self._d2_rear
+            d3 = 0 if zero_sensors else self._d3_left
+            d4 = 0 if zero_sensors else self._d4_right
             return {
                 "connected": self._connected,
                 "simulation": self._simulation_mode,
@@ -213,7 +239,11 @@ class UARTBridge:
                 "esp_cfg_min_pwm": self._esp_cfg_min_pwm,
                 "esp_cfg_wd_ms": self._esp_cfg_wd_ms,
                 "cfg_synced": self._cfg_synced,
-                "cfg_sync_status": "SIM" if self._simulation_mode else self._cfg_sync_status,
+                "cfg_sync_status": (
+                    "SIM"
+                    if self._simulation_mode
+                    else ("DISCONNECTED" if disconnected_hw else self._cfg_sync_status)
+                ),
             }
 
     def request_info(self) -> bool:
@@ -287,6 +317,8 @@ class UARTBridge:
                 self._esp_state = "ESP_RX_TIMEOUT"
             return (0, 0, 0, 0)
         with self._lock:
+            if not self._connected and not self._simulation_mode:
+                return (0, 0, 0, 0)
             return (self._d1_front, self._d2_rear, self._d3_left, self._d4_right)
 
     def _try_connect(self) -> bool:
@@ -299,12 +331,14 @@ class UARTBridge:
             if not os.path.exists(port):
                 continue
             try:
-                ser = serial.Serial(
-                    port=port,
-                    baudrate=self.cfg.serial_baudrate,
-                    timeout=self.cfg.serial_timeout_s,
-                    write_timeout=self.cfg.serial_timeout_s,
-                )
+                ser = serial.Serial()
+                ser.port = port
+                ser.baudrate = self.cfg.serial_baudrate
+                ser.timeout = self.cfg.serial_timeout_s
+                ser.write_timeout = self.cfg.serial_timeout_s
+                ser.dtr = False
+                ser.rts = False
+                ser.open()
                 ser.reset_input_buffer()
                 with self._lock:
                     self._ser = ser
@@ -318,7 +352,7 @@ class UARTBridge:
                     self._cfg_sync_status = "PENDING"
                     self._needs_cfg_sync = True
                 logger.info(
-                    "Connected to ESP32 Slave on %s @ %d baud",
+                    "Connected to ESP32 Slave on %s @ %d baud (no-reset DTR/RTS=False)",
                     port,
                     self.cfg.serial_baudrate,
                 )
@@ -326,21 +360,40 @@ class UARTBridge:
             except Exception as exc:
                 logger.debug("Serial port %s unavailable: %s", port, exc)
 
+        sim_ok = self._simulation_allowed()
         with self._lock:
             self._connected = False
-            self._simulation_mode = True
-            if not self._esp_state.startswith("SIM"):
-                self._esp_state = "SIM_OK"
+            self._simulation_mode = sim_ok
+            if sim_ok:
+                if not self._esp_state.startswith("SIM"):
+                    self._esp_state = "SIM_OK"
+            else:
+                self._esp_state = "ESP_DISCONNECTED"
+                self._d1_front = 0
+                self._d2_rear = 0
+                self._d3_left = 0
+                self._d4_right = 0
+                self._cfg_synced = False
+                self._cfg_sync_status = "DISCONNECTED"
         return False
 
     def _close_serial(self, expected_ser: Optional[serial.Serial] = None) -> None:
+        sim_ok = self._simulation_allowed()
         with self._lock:
             if expected_ser is not None and self._ser is not expected_ser:
                 return
             ser = self._ser
             self._ser = None
             self._connected = False
-            self._simulation_mode = True
+            self._simulation_mode = sim_ok
+            if not sim_ok:
+                self._esp_state = "ESP_DISCONNECTED"
+                self._d1_front = 0
+                self._d2_rear = 0
+                self._d3_left = 0
+                self._d4_right = 0
+                self._cfg_synced = False
+                self._cfg_sync_status = "DISCONNECTED"
         if ser is not None:
             try:
                 with self._serial_write_lock:
@@ -448,7 +501,11 @@ class UARTBridge:
             if urgent:
                 self._urgent_tx_event.clear()
 
-            if self.is_simulation_mode():
+            with self._lock:
+                is_conn = self._connected
+                is_sim = self._simulation_mode
+
+            if not is_conn:
                 if now - last_reconnect_attempt >= 2.5:
                     last_reconnect_attempt = now
                     with self._conn_lock:
@@ -457,10 +514,13 @@ class UARTBridge:
                         rx_partial = ""
                         continue
 
-                if urgent or (now - last_tx >= tx_period):
-                    last_tx = now
-                    self._update_simulation(now)
-                self._urgent_tx_event.wait(timeout=0.015)
+                if is_sim:
+                    if urgent or (now - last_tx >= tx_period):
+                        last_tx = now
+                        self._update_simulation(now)
+                    self._urgent_tx_event.wait(timeout=0.015)
+                else:
+                    self._urgent_tx_event.wait(timeout=0.05)
                 continue
 
             # Hardware UART mode
@@ -508,6 +568,6 @@ class UARTBridge:
                     self._urgent_tx_event.wait(timeout=0.005)
 
             except Exception as exc:
-                logger.warning("UART link lost (%s) — switching to Simulation Mode", exc)
+                logger.warning("UART link lost (%s) — closing serial port", exc)
                 self._close_serial(expected_ser=ser_in_use)
                 rx_partial = ""
