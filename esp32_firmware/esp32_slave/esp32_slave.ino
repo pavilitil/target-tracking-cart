@@ -16,7 +16,10 @@
  *
  * Behaviour:
  *   - Slew-rate limiter on the motor outputs (gentle ramp for the worm gearboxes)
- *   - Obstacle interlock: D1 < 35 cm blocks forward, D2 < 35 cm blocks reverse
+ *   - Obstacle interlock: D1 < 35 cm blocks forward, D2 < 35 cm blocks reverse; released only
+ *     after 3 consecutive real echoes beyond the release distance
+ *   - A trigger without an echo is "unknown", not "clear": the last distance is kept, and 400 cm
+ *     is reported only after 5 consecutive misses
  *   - 400 ms command watchdog: stops motors and clears bypass if the RPi goes silent
  *   - Builds on ESP32 Arduino Core v2.x and v3.x
  */
@@ -49,7 +52,7 @@ constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 18, 19, 17};
 constexpr uint8_t ECHO_PINS[NUM_SENSORS] = {34, 36, 39, 35}; // Input-only GPIOs
 
 // Control, PWM and safety constants
-constexpr const char* FW_VERSION        = "2.0.0";
+constexpr const char* FW_VERSION        = "2.0.1";
 constexpr uint32_t SERIAL_BAUD        = 115200;
 constexpr uint32_t PWM_FREQ_HZ        = 2000;  // 2 kHz PWM; keeps L298N switching losses (heating) low
 constexpr uint8_t  PWM_RESOLUTION     = 8;     // 8-bit: 0..255
@@ -63,7 +66,7 @@ uint16_t cfgStopCm     = 35;    // 10..80 cm: hard stop forward (D1) & reverse (
 uint16_t cfgReleaseCm  = 42;    // stop+3..120 cm: hysteresis release (+7 cm default)
 int16_t  cfgMinPwm     = 35;    // 0..120: deadzone threshold for 4x JGY-370 via L298N
 float    cfgAccelStep  = 6.0f;  // 1..60 PWM / 10ms tick (~0.42s 0->255)
-float    cfgDecelStep  = 10.0f; // 1..60 PWM / 10ms tick (~0.25s stop)
+float    cfgDecelStep  = 39.0f; // 1..60 PWM / 10ms tick (~70 ms); the RPi shapes the slowdown itself
 float    cfgEstopStep  = 45.0f; // 1..60 PWM / 10ms tick (deceleration ONLY)
 uint32_t cfgWatchdogMs = 400;   // 200..1000 ms: stop motors if RPi goes silent
 
@@ -81,6 +84,8 @@ constexpr uint32_t PULSE_TIMEOUT_US   = 18000; // ~300 cm max wait (18 ms) to ke
 constexpr uint32_t SENSOR_INTERVAL_MS = 25;    // Read one ultrasonic sensor every 25 ms
 constexpr uint32_t TELEMETRY_PERIOD_MS = 50;   // Send <STAT,...> at 20 Hz
 constexpr uint8_t  SENSOR_FAULT_MISSES = 8;    // Consecutive triggers with no ECHO rising edge -> fault
+constexpr uint8_t  CLEAR_AFTER_MISSES  = 5;    // Misses in a row (~0.5 s) before a reading becomes "clear" (400 cm)
+constexpr uint8_t  RELEASE_CONFIRM_ECHOES = 3; // Real echoes >= release distance needed to unlatch the interlock
 
 // Orthogonal trigger order: Front(0) -> Left(2) -> Rear(1) -> Right(3)
 constexpr uint8_t  SENSOR_ORDER[NUM_SENSORS] = {0, 2, 1, 3};
@@ -102,6 +107,8 @@ uint8_t  currentSensorIdx  = 0;
 uint8_t  orderPos          = 0;
 uint8_t  confirmHits[NUM_SENSORS]     = {0, 0, 0, 0};
 uint8_t  missedRiseCount[NUM_SENSORS] = {0, 0, 0, 0};
+uint8_t  missedEchoCount[NUM_SENSORS] = {0, 0, 0, 0}; // Consecutive triggers without a usable echo
+uint8_t  clearEchoCount[NUM_SENSORS]  = {0, 0, 0, 0}; // Consecutive real echoes >= release distance
 bool     priorityRePing    = false;
 bool     sensorFault       = false;
 
@@ -201,6 +208,15 @@ float slewStep(float currentVal, float targetVal, bool emergencyBrake) {
   return targetVal;
 }
 
+// The interlock opens on evidence that the obstacle is gone: several real echoes beyond the release
+// distance, or 400 cm after CLEAR_AFTER_MISSES misses in a row. One lost echo is not enough.
+bool isClearConfirmed(uint8_t idx) {
+  if (distancesCm[idx] < cfgReleaseCm) {
+    return false;
+  }
+  return clearEchoCount[idx] >= RELEASE_CONFIRM_ECHOES || missedEchoCount[idx] >= CLEAR_AFTER_MISSES;
+}
+
 void updateMotors() {
   uint32_t now = millis();
 
@@ -217,12 +233,12 @@ void updateMotors() {
   // Front (D1 = index 0) and rear (D2 = index 1) interlocks, with hysteresis
   if (distancesCm[0] <= cfgStopCm) {
     frontLatched = true;
-  } else if (distancesCm[0] >= cfgReleaseCm) {
+  } else if (isClearConfirmed(0)) {
     frontLatched = false;
   }
   if (distancesCm[1] <= cfgStopCm) {
     rearLatched = true;
-  } else if (distancesCm[1] >= cfgReleaseCm) {
+  } else if (isClearConfirmed(1)) {
     rearLatched = false;
   }
   bool frontObstacle = frontLatched;
@@ -324,41 +340,65 @@ void updateNextSensor() {
     missedRiseCount[currentSensorIdx] = 0;
   }
 
+  const uint8_t idx = currentSensorIdx;
   uint16_t rawCm = MAX_DISTANCE_CM;
+  bool validEcho = false;
   if (gotReady) {
     uint16_t cm = static_cast<uint16_t>((dur * 343UL) / 20000UL);
     if (cm >= 2 && cm <= MAX_DISTANCE_CM) {
       rawCm = cm;
+      validEcho = true;
     }
   }
 
-  // Anti-spike filter: a close reading is re-pinged after 25 ms and must repeat within +6 cm (soft legs/clothing give weak echoes)
-  if (gotRise && (rawCm <= cfgStopCm || (confirmHits[currentSensorIdx] == 1 && rawCm <= cfgStopCm + OBSTACLE_CONFIRM_MARGIN_CM))) {
-    if (confirmHits[currentSensorIdx] == 0) {
-      confirmHits[currentSensorIdx] = 1;
-      pendingHitCm[currentSensorIdx] = rawCm;
-      priorityRePing = true;
-    } else if (confirmHits[currentSensorIdx] == 1) {
-      confirmHits[currentSensorIdx] = 2;
-      distancesCm[currentSensorIdx] = min(pendingHitCm[currentSensorIdx], rawCm);
-      priorityRePing = false;
+  if (validEcho) {
+    missedEchoCount[idx] = 0;
+    if (rawCm < cfgReleaseCm) {
+      clearEchoCount[idx] = 0;
+    } else if (clearEchoCount[idx] < 250) {
+      clearEchoCount[idx]++;
+    }
+
+    // Anti-spike filter: a close reading is re-pinged after 25 ms and must repeat within +6 cm (soft legs/clothing give weak echoes)
+    if (rawCm <= cfgStopCm || (confirmHits[idx] == 1 && rawCm <= cfgStopCm + OBSTACLE_CONFIRM_MARGIN_CM)) {
+      if (confirmHits[idx] == 0) {
+        confirmHits[idx] = 1;
+        pendingHitCm[idx] = rawCm;
+        priorityRePing = true;
+      } else if (confirmHits[idx] == 1) {
+        confirmHits[idx] = 2;
+        distancesCm[idx] = min(pendingHitCm[idx], rawCm);
+        priorityRePing = false;
+      } else {
+        distancesCm[idx] = rawCm;
+        priorityRePing = false;
+      }
     } else {
-      distancesCm[currentSensorIdx] = rawCm;
+      confirmHits[idx] = 0;
       priorityRePing = false;
+      // Asymmetric EMA: weight 90% on new value when an obstacle approaches, 50% when it moves away
+      if (rawCm < distancesCm[idx]) {
+        distancesCm[idx] = static_cast<uint16_t>((rawCm * 9 + distancesCm[idx] * 1) / 10);
+      } else {
+        distancesCm[idx] = static_cast<uint16_t>((rawCm + distancesCm[idx]) / 2);
+      }
     }
   } else {
-    confirmHits[currentSensorIdx] = 0;
+    // No usable echo: keep the last distance, only a run of misses means open space. A close hit
+    // whose re-ping got no echo was not disproved (soft clothing), so it counts as an obstacle.
+    // A trigger without a rising edge is a wiring fault, never "clear".
     priorityRePing = false;
+    if (confirmHits[idx] == 1) {
+      confirmHits[idx] = 2;
+      distancesCm[idx] = pendingHitCm[idx];
+    }
     if (gotRise) {
-      // Asymmetric EMA: weight 90% on new value when an obstacle approaches, 50% when it moves away
-      if (rawCm < distancesCm[currentSensorIdx]) {
-        distancesCm[currentSensorIdx] = static_cast<uint16_t>(
-          (rawCm * 9 + distancesCm[currentSensorIdx] * 1) / 10
-        );
-      } else {
-        distancesCm[currentSensorIdx] = static_cast<uint16_t>(
-          (rawCm + distancesCm[currentSensorIdx]) / 2
-        );
+      if (missedEchoCount[idx] < 250) {
+        missedEchoCount[idx]++;
+      }
+      if (missedEchoCount[idx] >= CLEAR_AFTER_MISSES) {
+        distancesCm[idx] = MAX_DISTANCE_CM;
+        confirmHits[idx] = 0;
       }
     }
   }
