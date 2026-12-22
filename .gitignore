@@ -23,3 +23,6 @@ settings.json
 .settings_*.tmp
 operators.json
 .operators_*.tmp
+
+# Local Wi-Fi credentials (NEVER commit real passwords to git!)
+tools/wifi_profiles.conf

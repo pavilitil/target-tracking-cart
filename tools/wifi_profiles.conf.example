@@ -1,0 +1,14 @@
+# Template for mobile / additional Wi-Fi profiles (copy to tools/wifi_profiles.conf).
+# NEVER commit tools/wifi_profiles.conf (it is gitignored).
+#
+# Format (pipe-separated):
+#   PRIORITY|CON_NAME|SSID|PASSWORD
+#
+# Recommended priorities:
+#   110..130  Mobile hotspots (highest — always preferred when phone hotspot is on)
+#   50        Stationary / home / lab Wi-Fi (e.g. LabWiFi)
+#   10        Fallback AP (cartap / CART-AP @ 192.168.4.1)
+
+120|mobile-phone1|MyPhoneHotspot|CHANGE_ME_MIN8
+115|mobile-phone2|SecondHotspot|CHANGE_ME_MIN8
+110|mobile-esp|ThirdHotspot|CHANGE_ME_MIN8

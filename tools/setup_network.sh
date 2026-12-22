@@ -36,10 +36,10 @@ if [[ -z "$HOME_CON" ]]; then
 fi
 
 if [[ -n "$HOME_CON" && "$HOME_CON" != "$AP_CON" ]]; then
-  echo "Setting home Wi-Fi profile '$HOME_CON' autoconnect-priority to 100..."
-  nmcli con modify "$HOME_CON" connection.autoconnect yes connection.autoconnect-priority 100
+  echo "Setting stationary Wi-Fi profile '$HOME_CON' autoconnect-priority to 50 (below mobile hotspots)..."
+  nmcli con modify "$HOME_CON" connection.autoconnect yes connection.autoconnect-priority 50
 else
-  echo "WARNING: Active home Wi-Fi profile on wlan0 not detected; skipping priority 100."
+  echo "WARNING: Active home Wi-Fi profile on wlan0 not detected; skipping priority 50."
 fi
 
 if nmcli -t -f NAME con show | grep -Fxq "$AP_CON"; then
