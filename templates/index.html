@@ -554,22 +554,6 @@
                   <input type="number" step="0.01" min="0.05" max="0.50" data-key="follow_band_m" value="0.15">
                 </label>
                 <label class="field">
-                  <span>Цільова висота (px)</span>
-                  <input type="number" step="1" min="120" max="440" data-key="target_box_height_px" value="280">
-                </label>
-                <label class="field">
-                  <span>Калібрування K</span>
-                  <input type="number" step="1" min="100" max="1000" data-key="distance_calib_k" value="350">
-                </label>
-                <label class="field">
-                  <span>Зона утримання дальня (px)</span>
-                  <input type="number" step="1" min="5" max="100" data-key="hold_band_far_px" value="28">
-                </label>
-                <label class="field">
-                  <span>Зона утримання ближня (px)</span>
-                  <input type="number" step="1" min="10" max="140" data-key="hold_band_near_px" value="65">
-                </label>
-                <label class="field">
                   <span>Мертва зона курсу (px)</span>
                   <input type="number" step="1" min="4" max="60" data-key="steer_deadband_px" value="18">
                 </label>
@@ -601,8 +585,16 @@
 
 
           <details class="settings-group">
-            <summary>Коефіцієнти ПІД: курс і швидкість</summary>
+            <summary>Коефіцієнти швидкості та курсу</summary>
             <div class="fields-grid-3">
+              <label class="field">
+                <span>Швидкість Kp (1/м)</span>
+                <input type="number" step="0.05" min="0" max="10" data-key="kp_lin" value="1.20">
+              </label>
+              <label class="field">
+                <span>Швидкість Kd (с/м)</span>
+                <input type="number" step="0.05" min="0" max="5" data-key="kd_lin" value="0.25">
+              </label>
               <label class="field">
                 <span>Курс Kp</span>
                 <input type="number" step="0.01" min="0" max="10" data-key="steer_kp" value="1.60">
@@ -614,18 +606,6 @@
               <label class="field">
                 <span>Курс Kd</span>
                 <input type="number" step="0.005" min="0" max="10" data-key="steer_kd" value="0.085">
-              </label>
-              <label class="field">
-                <span>Швидкість Kp</span>
-                <input type="number" step="0.01" min="0" max="10" data-key="speed_kp" value="1.50">
-              </label>
-              <label class="field">
-                <span>Швидкість Ki</span>
-                <input type="number" step="0.005" min="0" max="10" data-key="speed_ki" value="0.020">
-              </label>
-              <label class="field">
-                <span>Швидкість Kd</span>
-                <input type="number" step="0.005" min="0" max="10" data-key="speed_kd" value="0.140">
               </label>
             </div>
           </details>

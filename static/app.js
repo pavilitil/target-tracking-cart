@@ -748,12 +748,12 @@ async function saveSettings() {
 }
 
 async function resetSettings() {
-  if (!confirm("Скинути всі 31 параметр до заводських значень?")) return;
+  if (!confirm("Скинути всі параметри до заводських значень?")) return;
   try {
     const res = await apiPost("/api/settings/reset", {});
     if (res.ok) {
       populateSettingsForm(res.settings);
-      showSettingsToast("Усі 31 параметр скинуто до стандартних.");
+      showSettingsToast("Усі параметри скинуто до стандартних.");
     }
   } catch (err) {
     console.error("Reset settings error:", err);

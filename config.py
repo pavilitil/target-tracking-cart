@@ -90,10 +90,12 @@ class CartConfig:
     steer_deadband_px: int = 18         # Avoid worm-gear hunting when person is centered
     steer_max_pwm: int = 255            # Maximum differential steering PWM for 4WD skid-steer
 
-    # --- Linear PID (Speed by box_height error: target_box_height - box_height) ---
-    speed_kp: float = 1.50
-    speed_ki: float = 0.020
-    speed_kd: float = 0.140
+    # --- Linear Speed Controller (Proportional + Derivative on distance in meters) ---
+    kp_lin: float = 1.20                # Normalized speed gain per meter error
+    kd_lin: float = 0.25                # Normalized damping gain per (m/s) distance rate
+    speed_kp: float = 1.50              # Legacy compat (not persisted)
+    speed_ki: float = 0.020             # Legacy compat (not persisted)
+    speed_kd: float = 0.140             # Legacy compat (not persisted)
     speed_max_forward_pwm: int = 255    # Maximum AI forward PWM (tunable live in Web UI)
     speed_max_reverse_pwm: int = 0      # Disable blind auto-reverse by default
 
@@ -137,7 +139,7 @@ class CartConfig:
     flask_port: int = 5000
     mjpeg_quality: int = 76
 
-    # --- 31 Persisted Tunables (settings.json): 26 numeric + 5 boolean ---
+    # --- Persisted Tunables (settings.json) ---
     PERSISTED_SETTINGS: ClassVar[Dict[str, Tuple[float, float]]] = {
         # Group 1: AI & Ultrasonic Safety (5)
         "yolo_conf_threshold": (0.15, 0.85),
@@ -159,22 +161,17 @@ class CartConfig:
         "person_height_m": (1.40, 2.00),
         "follow_distance_m": (0.80, 2.50),
         "follow_band_m": (0.05, 0.50),
-        "target_box_height_px": (120, 440),
-        "distance_calib_k": (100.0, 1000.0),
-        "hold_band_far_px": (5, 100),
-        "hold_band_near_px": (10, 140),
         "steer_deadband_px": (4, 60),
         "steer_max_pwm": (50, 255),
         "speed_max_forward_pwm": (60, 255),
         "min_effective_pwm": (15, 90),
         "motor_trim": (-0.25, 0.25),
-        # Group 4: Dual PID Gains (6)
+        # Group 4: Linear Speed & Steering Gains
+        "kp_lin": (0.0, 10.0),
+        "kd_lin": (0.0, 5.0),
         "steer_kp": (0.0, 10.0),
         "steer_ki": (0.0, 10.0),
         "steer_kd": (0.0, 10.0),
-        "speed_kp": (0.0, 10.0),
-        "speed_ki": (0.0, 10.0),
-        "speed_kd": (0.0, 10.0),
     }
 
     PERSISTED_BOOL_SETTINGS: ClassVar[Tuple[str, ...]] = (

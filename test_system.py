@@ -120,7 +120,7 @@ def test_1_dual_pid_fused_us_and_360_safety():
     )
     assert m_cl["distance_source"] == "CAMERA", f"Far US reading must not override close camera target: {m_cl}"
     assert l_cl <= 0 and r_cl <= 0, f"Cart must not accelerate forward into close person: L={l_cl}, R={r_cl}"
-    # 1i. Full-PWM tank turn and forward drive
+    # 1i. Full-PWM tank turn and proportional forward drive (far -> 255, moderate -> proportional < 255)
     ctrl_turn = DualPIDCartController(CartConfig())
     for step in range(12):
         l_t, r_t, _ = ctrl_turn.compute_auto_command(
@@ -129,13 +129,23 @@ def test_1_dual_pid_fused_us_and_360_safety():
         )
     assert l_t == 255 and r_t == -255, f"Expected full 100% 4WD tank turn right: L={l_t}, R={r_t}"
 
+    ctrl_mid = DualPIDCartController(CartConfig())
+    for step in range(10):
+        l_m, r_m, _ = ctrl_mid.compute_auto_command(
+            detected=True, cx=320, cy=240, box_height=230,
+            sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
+            distance_m=1.55, v_distance_mps=0.0, distance_source="GROUND"
+        )
+    assert 60 <= l_m <= 160 and l_m == r_m, f"Expected proportional mid speed at 1.55m: L={l_m}, R={r_m}"
+
     ctrl_fwd = DualPIDCartController(CartConfig())
     for step in range(15):
         l_f, r_f, _ = ctrl_fwd.compute_auto_command(
             detected=True, cx=320, cy=240, box_height=160,
-            sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033
+            sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
+            distance_m=2.20, v_distance_mps=0.0, distance_source="GROUND"
         )
-    assert l_f == 255 and r_f == 255, f"Expected full 100% AI forward drive: L={l_f}, R={r_f}"
+    assert l_f == 255 and r_f == 255, f"Expected saturated forward drive at 2.20m: L={l_f}, R={r_f}"
     print("[PASS] 1/8 PID, FUSED_US, front/rear stop, TTC, crouch, occlusion.")
 
 
@@ -372,7 +382,7 @@ def test_5_uart_protocol_and_sensor_bypass():
 def test_6_31_settings_persistence_and_reset():
     cfg = CartConfig()
     all_settings = cfg.settings_dict()
-    assert len(all_settings) == 37, f"Expected 37 persisted settings after T1, got {len(all_settings)}"
+    assert len(all_settings) == 32, f"Expected 32 persisted settings after T2, got {len(all_settings)}"
 
     clean, errors = CartConfig.validate_settings({
         "yolo_conf_threshold": "0,55",
@@ -538,7 +548,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/api/telemetry")
         assert res.status_code == 200
         telem = res.get_json()
-        assert len(telem["settings"]) == 37
+        assert len(telem["settings"]) == 32
         assert "d1_front" in telem["sensors"] and "d2_rear" in telem["sensors"]
         assert "distance_confidence" in telem["vision"] and "bearing_deg" in telem["vision"]
 

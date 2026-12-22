@@ -150,6 +150,9 @@ class DualPIDCartController:
         self._hold_linear: float = 0.0
         self._hold_angular: float = 0.0
         self._in_hold_band: bool = False
+        self._prev_dist_err_m: Optional[float] = None
+        self._prev_dist_time: Optional[float] = None
+        self._filtered_dist_rate: float = 0.0
         self.status_reason: str = "IDLE"
 
         # Corridor navigation state (PASS_CORNER -> SEARCH_PIVOT 180°)
@@ -168,6 +171,9 @@ class DualPIDCartController:
         self._hold_linear = 0.0
         self._hold_angular = 0.0
         self._in_hold_band = False
+        self._prev_dist_err_m = None
+        self._prev_dist_time = None
+        self._filtered_dist_rate = 0.0
         self._last_exit_dir = 0
         self._center_stable_since = None
         self._nav_state = "NONE"
@@ -236,10 +242,15 @@ class DualPIDCartController:
         frame_center_x = self.cfg.frame_width // 2
         error_x = 0.0
         error_h = 0.0
-        distance_source = "CAMERA"
-        fused_dist_m = round(self.cfg.distance_calib_k / max(30.0, float(box_height)), 2) if box_height > 20 else 0.0
+        dist_err_m = 0.0
+        used_source = distance_source if distance_source else "CAMERA"
+        fused_dist_m = (
+            float(distance_m)
+            if (distance_m is not None and distance_m > 0.0)
+            else (round(self.cfg.distance_calib_k / max(30.0, float(box_height)), 3) if box_height > 20 else 0.0)
+        )
 
-        if detected and box_height > 20:
+        if detected and (box_height > 20 or fused_dist_m > 0.0):
             self._last_seen_time = now
             self._occlusion_active = False
             self._nav_state = "NONE"
@@ -273,80 +284,116 @@ class DualPIDCartController:
             if abs(raw_angular) > 0.0:
                 raw_angular = math.copysign(float(self.cfg.steer_max_pwm), raw_angular)
 
-            # Sensor fusion: camera distance + front ultrasonic D1 -> FUSED_US
-            # Guard: never allow a far wall behind the person (between legs) to pull a close
-            # camera distance outward and drive the cart forward into the operator.
-            eff_box_height = float(box_height)
-            cam_dist_m = self.cfg.distance_calib_k / max(30.0, eff_box_height)
-            fused_dist_m = round(cam_dist_m, 2)
-            if (
-                not sensor_bypass
-                and abs(offset_x) <= 135
-                and self.cfg.obstacle_stop_cm <= d1_front <= 240
-            ):
-                us_dist_m = d1_front / 100.0
+            # Distance: meter-based proportional-derivative controller with deadband & deadzone linearization
+            if distance_m is not None and distance_m > 0.0:
+                eff_dist_m = float(distance_m)
+                used_source = distance_source if distance_source else "CAMERA"
+            else:
+                cam_dist_m = self.cfg.distance_calib_k / max(30.0, float(box_height))
+                eff_dist_m = cam_dist_m
+                used_source = "CAMERA"
                 if (
-                    us_dist_m <= (cam_dist_m + 0.25)
-                    and (abs(us_dist_m - cam_dist_m) <= 0.90 or us_dist_m <= 1.80)
+                    not sensor_bypass
+                    and abs(offset_x) <= 135
+                    and self.cfg.obstacle_stop_cm <= d1_front <= 240
                 ):
-                    fused_dist_m = round(0.40 * cam_dist_m + 0.60 * us_dist_m, 2)
-                    eff_box_height = self.cfg.distance_calib_k / max(0.35, fused_dist_m)
-                    distance_source = "FUSED_US"
+                    us_dist_m = d1_front / 100.0
+                    if abs(us_dist_m - cam_dist_m) <= 0.60:
+                        eff_dist_m = 0.40 * cam_dist_m + 0.60 * us_dist_m
+                        used_source = "FUSED_US"
+            fused_dist_m = round(eff_dist_m, 2)
+            distance_source = used_source
 
-            # Distance: hold band with hysteresis, posture guard, TTC brake
-            error_h_rate = -float(v_box_height) if v_box_height is not None else None
-            low_bh = self.cfg.target_box_height_px - self.cfg.hold_band_far_px
-            high_bh = self.cfg.target_box_height_px + self.cfg.hold_band_near_px
-            hyst = 8 if self._in_hold_band else 0
+            err_m = eff_dist_m - float(self.cfg.follow_distance_m)
+            dist_err_m = err_m
+            error_h = err_m * 100.0  # Telemetry compat (cm error)
+            half_band = float(self.cfg.follow_band_m) * 0.5
+            hyst = 0.04 if self._in_hold_band else 0.0
+
+            # Compute smoothed distance rate (m/s)
+            if self._prev_dist_time is None:
+                dt_dist = 1.0 / 30.0
+            else:
+                dt_dist = max(0.005, min(0.25, now - self._prev_dist_time))
+            if v_distance_mps is not None:
+                raw_rate = float(v_distance_mps)
+            elif self._prev_dist_err_m is not None:
+                raw_rate = (err_m - self._prev_dist_err_m) / dt_dist
+            else:
+                raw_rate = 0.0
+            self._filtered_dist_rate = 0.35 * raw_rate + 0.65 * self._filtered_dist_rate
+            self._prev_dist_err_m = err_m
+            self._prev_dist_time = now
+
+            ttc_looming = (
+                (v_distance_mps is not None and float(v_distance_mps) < -0.90)
+                or (
+                    v_box_height is not None
+                    and box_height > 20
+                    and (float(v_box_height) / float(max(box_height, 30))) > 0.55
+                )
+            )
 
             # CLIPPED_NEAR no longer halts movement; only CROUCHED holds position
             if posture_state == "CROUCHED":
                 self._in_hold_band = False
                 self.speed_pid.reset()
-                error_h = 0.0
                 raw_linear = 0.0
                 self.status_reason = f"POSTURE_HOLD ({posture_state})"
-            elif (low_bh - hyst) <= eff_box_height <= (high_bh + hyst):
+            elif ttc_looming and err_m > -half_band:
+                self._in_hold_band = False
+                self.speed_pid.reset()
+                raw_linear = 0.0
+                self.status_reason = "TTC_LOOMING_BRAKE"
+            elif abs(err_m) <= (half_band + hyst):
                 self._in_hold_band = True
                 self.speed_pid.reset()
-                error_h = 0.0
                 raw_linear = 0.0
                 self.status_reason = (
-                    "TARGET_DIST_OK (FUSED_US)" if distance_source == "FUSED_US" else "TARGET_DIST_OK (1.0-1.5m)"
+                    f"TARGET_DIST_OK ({used_source})" if used_source != "CAMERA" else "TARGET_DIST_OK"
                 )
-            else:
+            elif err_m > 0.0:
                 self._in_hold_band = False
-                if eff_box_height < low_bh:
-                    error_h = float(low_bh - eff_box_height)
-                else:
-                    error_h = float(high_bh - eff_box_height)
-                raw_linear = self.speed_pid.update(error_h, now, error_rate=error_h_rate)
-
-                # Visual time-to-contact (looming) brake
-                if (
-                    v_box_height is not None
-                    and raw_linear > 0
-                    and (v_box_height / float(max(box_height, 30))) > 0.55
-                ):
-                    raw_linear = 0.0
-                    self.status_reason = "TTC_LOOMING_BRAKE"
-                elif raw_linear > 0:
-                    # Full forward PWM, but turn in place first when the target is far off-center
-                    raw_linear = float(self.cfg.speed_max_forward_pwm)
+                eff_err = err_m - half_band
+                v_norm = float(self.cfg.kp_lin) * eff_err + float(self.cfg.kd_lin) * self._filtered_dist_rate
+                v_norm = max(0.0, min(1.0, v_norm))
+                self.speed_pid.last_p = round(float(self.cfg.kp_lin) * eff_err, 3)
+                self.speed_pid.last_i = 0.0
+                self.speed_pid.last_d = round(float(self.cfg.kd_lin) * self._filtered_dist_rate, 3)
+                self.speed_pid.last_output = round(v_norm, 3)
+                if v_norm > 0.0:
+                    min_pwm = float(self.cfg.min_effective_pwm)
+                    max_pwm = float(self.cfg.speed_max_forward_pwm)
+                    raw_linear = min_pwm + (max_pwm - min_pwm) * v_norm
                     turn_pivot_thresh = max(self.cfg.steer_deadband_px + 32, 50)
                     if abs(raw_angular) > 0.0 and abs(error_x) > turn_pivot_thresh:
                         raw_linear = 0.0
                         self.status_reason = "TURNING_TO_TARGET"
                     else:
-                        if abs(raw_angular) > 0.0:
-                            raw_linear *= 0.55
                         self.status_reason = (
-                            "FOLLOWING_FUSED_US" if distance_source == "FUSED_US" else "FOLLOWING_FORWARD"
+                            f"FOLLOWING ({used_source})" if used_source != "CAMERA" else "FOLLOWING_FORWARD"
                         )
-                elif raw_linear < 0:
-                    self.status_reason = "TOO_CLOSE_BACKING_OFF"
                 else:
+                    raw_linear = 0.0
                     self.status_reason = "HOLDING_DISTANCE"
+            else:
+                # Target closer than follow_distance_m - half_band
+                self._in_hold_band = False
+                max_rev = float(self.cfg.speed_max_reverse_pwm)
+                if max_rev > 0.0:
+                    eff_err = abs(err_m) - half_band
+                    v_rev = float(self.cfg.kp_lin) * eff_err - float(self.cfg.kd_lin) * self._filtered_dist_rate
+                    v_rev = max(0.0, min(1.0, v_rev))
+                    if v_rev > 0.0:
+                        min_pwm = float(self.cfg.min_effective_pwm)
+                        raw_linear = -(min_pwm + (max_rev - min_pwm) * v_rev)
+                        self.status_reason = "TOO_CLOSE_BACKING_OFF"
+                    else:
+                        raw_linear = 0.0
+                        self.status_reason = "TOO_CLOSE_HOLD"
+                else:
+                    raw_linear = 0.0
+                    self.status_reason = "TOO_CLOSE_HOLD"
 
             self._hold_linear = raw_linear
             self._hold_angular = raw_angular
@@ -505,6 +552,7 @@ class DualPIDCartController:
         metrics: Dict[str, Any] = {
             "error_x": round(error_x, 1),
             "error_h": round(error_h, 1),
+            "dist_err_m": round(dist_err_m, 3),
             "linear_pwm": round(self._smooth_linear, 1),
             "angular_pwm": round(self._smooth_angular, 1),
             "steer_p": round(self.steering_pid.last_p, 1),
