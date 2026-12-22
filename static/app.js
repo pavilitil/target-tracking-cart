@@ -415,6 +415,21 @@ async function reconnectEsp32() {
   }
 }
 
+async function flashEsp32() {
+  if (currentMode !== "STOP") {
+    alert("Переведіть візок у режим STOP перед оновленням прошивки ESP32.");
+    return;
+  }
+  if (!confirm("Оновити прошивку ESP32 через tools/flash_esp32.sh? Сервіс може тимчасово перезапуститися.")) return;
+  try {
+    const res = await apiPost("/api/esp32/flash", {});
+    showSettingsToast(res.ok ? (res.message || "Перепрошивка запущена") : (res.error || "Помилка"));
+    fetchDiagnostics();
+  } catch (err) {
+    console.error("Flash ESP32 error:", err);
+  }
+}
+
 async function toggleSensorBypass() {
   try {
     const res = await apiPost("/api/sensor_bypass", { bypass: !sensorBypass });

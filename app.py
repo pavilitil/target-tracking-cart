@@ -7,7 +7,9 @@ import atexit
 from collections import deque
 import logging
 import math
+import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -151,6 +153,9 @@ class RobotCartSupervisor:
         self._last_logged_esp_state: str = ""
         self._last_logged_uv: bool = False
         self._last_logged_cam_fault: bool = False
+        self._esp_flash_lock = threading.Lock()
+        self._esp_flashing: bool = False
+        self._esp_flash_status: str = ""
 
     def _calibrate_pitch_from_feet(self, dist_m: float = 1.25) -> Tuple[bool, str, float]:
         bbox = self.tracker.get_last_raw_bbox()
@@ -969,6 +974,50 @@ def api_sensor_bypass():
 def api_uart_reconnect():
     connected = supervisor.uart.reconnect()
     return jsonify({"ok": True, "connected": connected, "port": supervisor.cfg.serial_port})
+
+
+@app.route("/api/esp32/flash", methods=["POST"])
+def api_esp32_flash():
+    with supervisor._lock:
+        if supervisor.mode != "STOP":
+            return jsonify({"ok": False, "error": "Перепрошивка дозволена лише в режимі STOP"}), 409
+    if not supervisor._esp_flash_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "error": "Перепрошивка вже виконується"}), 409
+
+    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "flash_esp32.sh")
+    if not os.path.exists(script_path):
+        supervisor._esp_flash_lock.release()
+        return jsonify({"ok": False, "error": "tools/flash_esp32.sh не знайдено"}), 404
+
+    port = supervisor.cfg.serial_port
+
+    def _run_flash():
+        supervisor._esp_flashing = True
+        supervisor._esp_flash_status = "Перепрошивка ESP32..."
+        try:
+            logger.info("Starting ESP32 firmware flash via %s (port=%s)", script_path, port)
+            proc = subprocess.run(
+                ["bash", script_path, port],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            out = (proc.stdout + "\n" + proc.stderr).strip()
+            if proc.returncode == 0:
+                supervisor._esp_flash_status = out.splitlines()[-1] if out else "OK"
+                logger.info("ESP32 flash finished: %s", supervisor._esp_flash_status)
+            else:
+                supervisor._esp_flash_status = f"Помилка ({proc.returncode}): {out[-300:]}"
+                logger.error("ESP32 flash failed: %s", supervisor._esp_flash_status)
+        except Exception as exc:
+            supervisor._esp_flash_status = f"Помилка: {exc}"
+            logger.error("ESP32 flash exception: %s", exc)
+        finally:
+            supervisor._esp_flashing = False
+            supervisor._esp_flash_lock.release()
+
+    threading.Thread(target=_run_flash, name="ESP32FlashThread", daemon=True).start()
+    return jsonify({"ok": True, "message": "Перепрошивка ESP32 запущена — дивіться журнал діагностики"})
 
 
 @app.route("/api/calibrate_distance", methods=["POST"])
