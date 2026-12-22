@@ -4,8 +4,10 @@ Protocol:
   - TX to ESP32:   <CMD,L_PWM,R_PWM>\n or <CMD,L_PWM,R_PWM,1>\n (bench sensor bypass)
   - RX from ESP32: <STAT,D1,D2,D3,D4,STATE>\n
     where D1=Front, D2=Rear, D3=Left, D4=Right (all HC-SR04, cm)
-A STOP is sent immediately (not on the next TX tick). If the ESP32 is not connected, the
-bridge reconnects periodically and runs a simulation mode meanwhile.
+A STOP is sent immediately (not on the next TX tick). A motor command that the control loop has
+not refreshed for `command_max_age_s` is sent as 0,0, so a hung loop cannot keep the wheels
+turning. If the ESP32 is not connected, the bridge reconnects periodically and runs a simulation
+mode meanwhile (never on a real Raspberry Pi).
 """
 
 import logging
@@ -19,6 +21,9 @@ import serial
 from config import CartConfig, CONFIG
 
 logger = logging.getLogger("UARTBridge")
+
+# RPi soft_ramp_decel_step (PWM per 33 ms) -> ESP32 decel (PWM per 10 ms)
+ESP_DECEL_FACTOR = 1.4
 
 
 def is_raspberry_pi() -> bool:
@@ -55,6 +60,8 @@ class UARTBridge:
         # Command state (sensor bypass always starts off)
         self._cmd_left_pwm: int = 0
         self._cmd_right_pwm: int = 0
+        self._cmd_time: float = time.monotonic()
+        self._cmd_stale_logged: bool = False
         self._sensor_bypass: bool = False
         self._last_tx_frame: str = "<CMD,0,0>"
 
@@ -72,8 +79,11 @@ class UARTBridge:
         self._connect_time: float = 0.0
         self._tx_count: int = 0
         self._rx_count: int = 0
+        self._stat_seq: int = 0          # Increments on every <STAT>, so consumers can skip repeats
+        self._link_loss_count: int = 0   # Increments every time an open port is closed
+        self._suspended: bool = False    # Port released for flashing: no reconnect attempts
 
-        # ESP32 v2.0.0 runtime config & INFO sync state
+        # ESP32 v2.x runtime config & INFO sync state
         self._fw_version: Optional[str] = None
         self._esp_cfg_stop_cm: Optional[int] = None
         self._esp_cfg_rel_cm: Optional[int] = None
@@ -82,7 +92,10 @@ class UARTBridge:
         self._cfg_synced: bool = False
         self._cfg_sync_status: str = "SIM" if sim_ok else "DISCONNECTED"
         self._cfg_ack_event = threading.Event()
+        self._cfg_sync_lock = threading.Lock()
+        self._cfg_requested: Optional[Tuple[int, int, int, int]] = None  # (stop, release, min_pwm, wd)
         self._needs_cfg_sync: bool = False
+        self._last_cfg_attempt: float = 0.0
 
     def _simulation_allowed(self) -> bool:
         mode = str(getattr(self.cfg, "allow_simulation", "auto")).strip().lower()
@@ -135,16 +148,38 @@ class UARTBridge:
             was_moving = (self._cmd_left_pwm != 0) or (self._cmd_right_pwm != 0)
             self._cmd_left_pwm = l_clamped
             self._cmd_right_pwm = r_clamped
+            self._cmd_time = time.monotonic()
+            self._cmd_stale_logged = False
             if was_moving and l_clamped == 0 and r_clamped == 0:
                 urgent_stop = True
         if urgent_stop:
             self._urgent_tx_event.set()
+
+    def _fresh_command_locked(self, now: float) -> Tuple[int, int]:
+        """
+        Returns the motor command to transmit; caller holds self._lock. A non-zero command older
+        than command_max_age_s means the control loop died or hung, so it is dropped to 0,0.
+        """
+        if self._cmd_left_pwm == 0 and self._cmd_right_pwm == 0:
+            return 0, 0
+        if (now - self._cmd_time) <= float(self.cfg.command_max_age_s):
+            return self._cmd_left_pwm, self._cmd_right_pwm
+        if not self._cmd_stale_logged:
+            self._cmd_stale_logged = True
+            logger.error(
+                "Control loop silent for %.2f s - sending 0,0 instead of %d,%d",
+                now - self._cmd_time,
+                self._cmd_left_pwm,
+                self._cmd_right_pwm,
+            )
+        return 0, 0
 
     def send_immediate_stop(self) -> None:
         """Sends <CMD,0,0> to the ESP32 immediately (< 10 ms)."""
         with self._lock:
             self._cmd_left_pwm = 0
             self._cmd_right_pwm = 0
+            self._cmd_time = time.monotonic()
             ser = self._ser
             bypass = self._sensor_bypass
         frame = self.format_cmd_frame(0, 0, bypass)
@@ -166,10 +201,35 @@ class UARTBridge:
     def reconnect(self) -> bool:
         """Closes the port and tries to connect to the ESP32 right away."""
         with self._conn_lock:
+            if self._suspended:
+                return False
             self._close_serial()
             ok = self._try_connect()
         logger.info("Manual ESP32 UART reconnect result: connected=%s", ok)
         return ok
+
+    def suspend(self) -> None:
+        """Stops the motors and releases the serial port (for flashing) until resume()."""
+        self.send_immediate_stop()
+        with self._conn_lock:
+            self._suspended = True
+            self._close_serial()
+        logger.info("ESP32 serial port released")
+
+    def resume(self) -> bool:
+        """Allows reconnecting again after suspend() and connects right away."""
+        with self._conn_lock:
+            self._suspended = False
+            return self._try_connect()
+
+    def get_link_loss_count(self) -> int:
+        with self._lock:
+            return self._link_loss_count
+
+    def get_stat_seq(self) -> int:
+        """Counter of received <STAT> frames (simulation ticks count too)."""
+        with self._lock:
+            return self._stat_seq
 
     def set_simulated_distances(
         self, d1: Optional[int], d2: Optional[int], d3: Optional[int], d4: Optional[int]
@@ -266,26 +326,40 @@ class UARTBridge:
         timeout_s: float = 0.30,
     ) -> bool:
         """
-        Sends <CFG,stop,rel,min_pwm,accel,decel,estop,wd_ms> to ESP32 v2.x and waits for
-        <CFGACK,...> up to `retries` times. Safe no-op in simulation mode.
+        Sends <CFG,stop,rel,min_pwm,accel,decel,estop,wd_ms> to ESP32 v2.x and waits for a
+        <CFGACK,...> that repeats the requested values, up to `retries` times. Calls from
+        several threads run one after another. Safe no-op in simulation mode.
         """
+        with self._cfg_sync_lock:
+            return self._sync_esp32_config_locked(cfg, retries, timeout_s)
+
+    def _sync_esp32_config_locked(
+        self, cfg: Optional[CartConfig], retries: int, timeout_s: float
+    ) -> bool:
         target_cfg = cfg if cfg is not None else self.cfg
         with self._lock:
             if self._simulation_mode or not self._connected or self._ser is None:
                 self._cfg_sync_status = "SIM" if self._simulation_mode else "PENDING"
                 self._cfg_synced = False
                 return False
-            self._cfg_sync_status = "PENDING"
+            if not self._cfg_synced and self._cfg_sync_status not in ("FAILED", "UNSUPPORTED"):
+                self._cfg_sync_status = "PENDING"
+            previous_status = self._cfg_sync_status
+            self._last_cfg_attempt = time.monotonic()
             ser = self._ser
 
         stop_cm = max(10, min(80, int(target_cfg.obstacle_stop_cm)))
         rel_cm = max(stop_cm + 3, min(120, stop_cm + 7))
         min_pwm = max(0, min(120, int(target_cfg.min_effective_pwm)))
         accel = max(1, min(60, int(round(float(target_cfg.soft_ramp_accel_step) * 0.3))))
-        decel = max(1, min(60, int(round(float(target_cfg.soft_ramp_decel_step) * 0.35))))
+        # The RPi already ramps AUTO commands down (28 PWM / 33 ms); a faster ESP32 ramp avoids adding
+        # a second lag, which made in-place pivots overshoot by several degrees.
+        decel = max(1, min(60, int(round(float(target_cfg.soft_ramp_decel_step) * ESP_DECEL_FACTOR))))
         estop = 45
         wd_ms = 400
         frame = f"<CFG,{stop_cm},{rel_cm},{min_pwm},{accel},{decel},{estop},{wd_ms}>\n"
+        with self._lock:
+            self._cfg_requested = (stop_cm, rel_cm, min_pwm, wd_ms)
 
         for _ in range(max(1, int(retries))):
             self._cfg_ack_event.clear()
@@ -307,14 +381,14 @@ class UARTBridge:
         with self._lock:
             self._cfg_synced = False
             self._cfg_sync_status = "UNSUPPORTED" if self._fw_version is None else "FAILED"
-        logger.warning("ESP32 config sync not acknowledged (%s)", self._cfg_sync_status)
+            status = self._cfg_sync_status
+        if status != previous_status:
+            logger.warning("ESP32 config sync not acknowledged (%s)", status)
         return False
 
     def get_sensors_tuple(self) -> Tuple[int, int, int, int]:
         """Returns (d1_front, d2_rear, d3_left, d4_right) in centimeters."""
         if self.is_rx_stale():
-            with self._lock:
-                self._esp_state = "ESP_RX_TIMEOUT"
             return (0, 0, 0, 0)
         with self._lock:
             if not self._connected and not self._simulation_mode:
@@ -384,6 +458,8 @@ class UARTBridge:
                 return
             ser = self._ser
             self._ser = None
+            if ser is not None and self._connected:
+                self._link_loss_count += 1
             self._connected = False
             self._simulation_mode = sim_ok
             if not sim_ok:
@@ -413,6 +489,21 @@ class UARTBridge:
                 self._esp_cfg_wd_ms = int(info_match.group(5))
                 self._last_rx_time = time.monotonic()
                 self._rx_count += 1
+                # The ESP32 sends <INFO> at boot. After a reboot it is back on compiled-in
+                # thresholds, so push ours again when they differ from what was requested.
+                active = (
+                    self._esp_cfg_stop_cm,
+                    self._esp_cfg_rel_cm,
+                    self._esp_cfg_min_pwm,
+                    self._esp_cfg_wd_ms,
+                )
+                rebooted = self._cfg_synced and active != self._cfg_requested
+                if rebooted:
+                    self._cfg_synced = False
+                    self._cfg_sync_status = "PENDING"
+                    self._needs_cfg_sync = True
+            if rebooted:
+                logger.warning("ESP32 is back on default thresholds (reboot?) - sending config again")
             return
 
         cfg_match = self.CFGACK_PATTERN.search(line)
@@ -422,11 +513,20 @@ class UARTBridge:
                 self._esp_cfg_rel_cm = int(cfg_match.group(2))
                 self._esp_cfg_min_pwm = int(cfg_match.group(3))
                 self._esp_cfg_wd_ms = int(cfg_match.group(7))
-                self._cfg_synced = True
-                self._cfg_sync_status = "SYNCED"
+                acked = (
+                    self._esp_cfg_stop_cm,
+                    self._esp_cfg_rel_cm,
+                    self._esp_cfg_min_pwm,
+                    self._esp_cfg_wd_ms,
+                )
+                matches = self._cfg_requested is None or acked == self._cfg_requested
+                if matches:
+                    self._cfg_synced = True
+                    self._cfg_sync_status = "SYNCED"
                 self._last_rx_time = time.monotonic()
                 self._rx_count += 1
-            self._cfg_ack_event.set()
+            if matches:
+                self._cfg_ack_event.set()
             return
 
         if line.startswith("<STAT,") and line.endswith(">"):
@@ -440,6 +540,7 @@ class UARTBridge:
                     self._esp_state = parts[4]
                     self._last_rx_time = time.monotonic()
                     self._rx_count += 1
+                    self._stat_seq += 1
                 return
         match = self.STAT_PATTERN.search(line)
         if not match:
@@ -457,11 +558,11 @@ class UARTBridge:
             self._esp_state = state
             self._last_rx_time = time.monotonic()
             self._rx_count += 1
+            self._stat_seq += 1
 
     def _update_simulation(self, now: float) -> None:
         with self._lock:
-            l_pwm = self._cmd_left_pwm
-            r_pwm = self._cmd_right_pwm
+            l_pwm, r_pwm = self._fresh_command_locked(now)
             bypass = self._sensor_bypass
             frame = self.format_cmd_frame(l_pwm, r_pwm, bypass)
             self._last_tx_frame = frame
@@ -479,6 +580,7 @@ class UARTBridge:
             self._d2_rear = d2
             self._d3_left = d3
             self._d4_right = d4
+            self._stat_seq += 1
 
             if bypass:
                 self._esp_state = "SIM_BYPASS"
@@ -488,6 +590,11 @@ class UARTBridge:
                 self._esp_state = "SIM_STOP"
             else:
                 self._esp_state = "SIM_OK"
+
+    def _sync_worker(self, ask_info: bool) -> None:
+        if ask_info:
+            self.request_info()
+        self.sync_esp32_config()
 
     def _io_loop(self) -> None:
         tx_period = 1.0 / float(self.cfg.uart_tx_rate_hz)
@@ -509,7 +616,7 @@ class UARTBridge:
                 if now - last_reconnect_attempt >= 2.5:
                     last_reconnect_attempt = now
                     with self._conn_lock:
-                        connected_now = self._try_connect()
+                        connected_now = (not self._suspended) and self._try_connect()
                     if connected_now:
                         rx_partial = ""
                         continue
@@ -525,12 +632,16 @@ class UARTBridge:
 
             # Hardware UART mode
             with self._lock:
-                do_sync = self._needs_cfg_sync
+                retry_due = not self._cfg_synced and (now - self._last_cfg_attempt) >= 5.0
+                do_sync = self._needs_cfg_sync or retry_due
                 if do_sync:
                     self._needs_cfg_sync = False
+                    self._last_cfg_attempt = now
+                    ask_info = self._fw_version is None
             if do_sync:
                 threading.Thread(
-                    target=lambda: (self.request_info(), self.sync_esp32_config()),
+                    target=self._sync_worker,
+                    args=(ask_info,),
                     name="ESP32CfgSync",
                     daemon=True,
                 ).start()
@@ -540,8 +651,7 @@ class UARTBridge:
                 if urgent or (now - last_tx >= tx_period):
                     last_tx = now
                     with self._lock:
-                        l_pwm = self._cmd_left_pwm
-                        r_pwm = self._cmd_right_pwm
+                        l_pwm, r_pwm = self._fresh_command_locked(now)
                         bypass = self._sensor_bypass
                         ser = self._ser
                     ser_in_use = ser
