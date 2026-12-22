@@ -220,6 +220,10 @@ class DualPIDCartController:
         now: Optional[float] = None,
         posture_state: str = "STANDING",
         sensor_bypass: bool = False,
+        distance_m: Optional[float] = None,
+        v_distance_mps: Optional[float] = None,
+        distance_source: str = "CAMERA",
+        bearing_deg: Optional[float] = None,
     ) -> Tuple[int, int, Dict[str, Any]]:
         """
         Calculates (left_pwm, right_pwm, debug_metrics) in AUTO AI mode.
@@ -295,7 +299,8 @@ class DualPIDCartController:
             high_bh = self.cfg.target_box_height_px + self.cfg.hold_band_near_px
             hyst = 8 if self._in_hold_band else 0
 
-            if posture_state != "STANDING":
+            # CLIPPED_NEAR no longer halts movement; only CROUCHED holds position
+            if posture_state == "CROUCHED":
                 self._in_hold_band = False
                 self.speed_pid.reset()
                 error_h = 0.0

@@ -29,7 +29,11 @@ class CartConfig:
     frame_width: int = 640
     frame_height: int = 480
     target_fps: int = 30
-    camera_fov_deg: float = 60.6  # Waveshare OV5647 standard lens
+    camera_fov_deg: float = 53.5  # Legacy alias; control uses camera_hfov_deg
+    camera_hfov_deg: float = 53.5  # Measured horizontal FOV (user cart: 36.0° @ 65 cm / 1.00 m)
+    camera_height_m: float = 0.19  # Lens height above floor (m)
+    camera_pitch_deg: float = 0.0  # Lens pitch angle (deg, + = tilted upward)
+    person_height_m: float = 1.70  # Assumed operator height for full-body fallback (m)
     camera_hflip: bool = False
     camera_vflip: bool = False
 
@@ -67,7 +71,9 @@ class CartConfig:
     #   box_height = 350 px -> 1.00 m (minimum follow distance)
     #   box_height = 280 px -> 1.25 m (target setpoint)
     #   box_height = 233 px -> 1.50 m (outer follow threshold)
-    distance_calib_k: float = 350.0
+    distance_calib_k: float = 350.0  # Legacy demo-only constant (unused in control loop)
+    follow_distance_m: float = 1.25  # Desired following distance (m)
+    follow_band_m: float = 0.15      # Deadband width around follow_distance_m (m)
     target_distance_min_m: float = 1.00
     target_distance_max_m: float = 1.50
 
@@ -146,7 +152,13 @@ class CartConfig:
         "corner_pass_pwm": (45, 255),
         "search_pivot_max_s": (1.0, 8.0),
         "search_pivot_pwm": (45, 255),
-        # Group 3: Motors, Speed, Distance & Camera (9 numeric + 4 bool below)
+        # Group 3: Motors, Speed, Distance & Camera
+        "camera_height_m": (0.05, 1.50),
+        "camera_pitch_deg": (-30.0, 40.0),
+        "camera_hfov_deg": (25.0, 120.0),
+        "person_height_m": (1.40, 2.00),
+        "follow_distance_m": (0.80, 2.50),
+        "follow_band_m": (0.05, 0.50),
         "target_box_height_px": (120, 440),
         "distance_calib_k": (100.0, 1000.0),
         "hold_band_far_px": (5, 100),

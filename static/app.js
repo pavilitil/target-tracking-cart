@@ -342,12 +342,12 @@ function updateLockButtons() {
 
 async function calibrateDistance125() {
   try {
-    const res = await apiPost("/api/calibrate_distance", {});
+    const res = await apiPost("/api/calibrate_distance", { distance_m: 1.25 });
     if (res.ok) {
       if (res.settings) populateSettingsForm(res.settings);
-      showSettingsToast(`Відкалібровано 1.25 м (H=${res.target_box_height_px} px, K=${res.distance_calib_k})`);
+      showSettingsToast(res.message || `Нахил камери відкалібровано: ${res.camera_pitch_deg}°`);
     } else {
-      alert(res.error || "Не вдалося відкалібрувати дистанцію");
+      alert(res.error || "Не вдалося відкалібрувати нахил камери");
     }
   } catch (err) {
     console.error("Calibration error:", err);
@@ -599,9 +599,8 @@ function updateQuickTuneReadouts() {
   }
   if (distEl) {
     const m = Number(distEl.value);
-    const bh = Math.max(120, Math.min(440, Math.round(currentCalibK / Math.max(0.5, m))));
     const el = document.getElementById("qt-val-dist");
-    if (el) el.textContent = `${m.toFixed(2)} м (${bh} px)`;
+    if (el) el.textContent = `${m.toFixed(2)} м`;
   }
   if (stopEl) {
     const cm = Number(stopEl.value);
@@ -635,9 +634,8 @@ function syncQuickTuneFromSettings(settings) {
   setVal("qt-obs-stop", settings.obstacle_stop_cm);
   setVal("qt-obs-slow", settings.obstacle_slow_cm);
   setVal("qt-steer-db", settings.steer_deadband_px);
-  if (settings.target_box_height_px) {
-    const k = Number(settings.distance_calib_k || currentCalibK || 350);
-    const distM = Math.max(0.8, Math.min(2.5, k / Number(settings.target_box_height_px)));
+  if (settings.follow_distance_m !== undefined) {
+    const distM = Math.max(0.8, Math.min(2.5, Number(settings.follow_distance_m)));
     setVal("qt-follow-dist", (Math.round(distM * 20) / 20).toFixed(2));
   }
   updateQuickTuneReadouts();
@@ -688,9 +686,8 @@ function applyQuickFollowDist(meters) {
   const m = Math.max(0.8, Math.min(2.5, Number(meters)));
   const el = document.getElementById("qt-follow-dist");
   if (el) el.value = m.toFixed(2);
-  const bh = Math.max(120, Math.min(440, Math.round(currentCalibK / m)));
   updateQuickTuneReadouts();
-  queueQuickSettingsPatch({ target_box_height_px: bh });
+  queueQuickSettingsPatch({ follow_distance_m: Number(m.toFixed(2)) });
 }
 
 function initQuickTuneSliders() {
@@ -715,9 +712,8 @@ function initQuickTuneSliders() {
   if (distEl) {
     distEl.addEventListener("input", () => {
       const m = Number(distEl.value);
-      const bh = Math.max(120, Math.min(440, Math.round(currentCalibK / Math.max(0.5, m))));
       updateQuickTuneReadouts();
-      queueQuickSettingsPatch({ target_box_height_px: bh });
+      queueQuickSettingsPatch({ follow_distance_m: Number(m.toFixed(2)) });
     });
   }
 }
@@ -948,12 +944,17 @@ async function pollTelemetry() {
     // Video overlays
     const fpsEl = document.getElementById("hud-fps-pill");
     if (fpsEl) fpsEl.textContent = `${Math.round(Number(d.fps || 0))} FPS`;
+    const formatDistMeta = (vis) => {
+      const src = vis.distance_source && vis.distance_source !== "NONE" ? vis.distance_source : "";
+      const conf = vis.distance_confidence !== undefined ? `${Math.round(Number(vis.distance_confidence) * 100)}%` : "";
+      return [src, conf].filter(Boolean).join(" ");
+    };
     const tgtPill = document.getElementById("hud-target-pill");
     if (tgtPill) {
       if (v.detected) {
         const who = v.operator_name ? `Оператор: ${v.operator_name}` : "Людина в кадрі";
-        const src = v.distance_source === "FUSED_US" ? " · УЗ" : "";
-        tgtPill.textContent = `${who} · ${Number(v.distance_m).toFixed(2)} м${src}`;
+        const meta = formatDistMeta(v);
+        tgtPill.textContent = `${who} · ${Number(v.distance_m).toFixed(2)} м` + (meta ? ` (${meta})` : "");
       } else if (v.occluded) {
         tgtPill.textContent = "Утримання цілі (перекриття)...";
       } else {
@@ -1000,9 +1001,10 @@ async function pollTelemetry() {
     const opDist = document.getElementById("auto-op-dist");
     const opAvatar = document.getElementById("auto-op-avatar");
     if (v.detected) {
+      const meta = formatDistMeta(v);
       opTitle.textContent = v.operator_name || "Людина в кадрі";
       opSub.textContent = formatHeaderSubtitle(d);
-      opDist.textContent = `${Number(v.distance_m).toFixed(2)} м` + (v.distance_source === "FUSED_US" ? " · УЗ" : "");
+      opDist.textContent = `${Number(v.distance_m).toFixed(2)} м` + (meta ? ` · ${meta}` : "");
     } else {
       opTitle.textContent = "Очікування цілі";
       opSub.textContent = formatHeaderSubtitle(d);
@@ -1040,7 +1042,10 @@ async function pollTelemetry() {
     document.getElementById("t-right-val").textContent = `${rPwm} (${rPct}%)`;
     setBiBar("t-left-bar", lPwm);
     setBiBar("t-right-bar", rPwm);
-    document.getElementById("t-dist").textContent = v.detected ? `${Number(v.distance_m).toFixed(2)} м` : "-- м";
+    const distMeta = v.detected ? formatDistMeta(v) : "";
+    document.getElementById("t-dist").textContent = v.detected
+      ? `${Number(v.distance_m).toFixed(2)} м` + (distMeta ? ` · ${distMeta}` : "")
+      : "-- м";
     document.getElementById("t-bh").textContent = `${v.box_height || 0} px`;
     document.getElementById("t-cam-fps").textContent = `${Number(d.fps || 0).toFixed(1)} FPS · ${v.detector || "AI"}`;
     document.getElementById("t-cpu-pwr").textContent = `${temp.toFixed(1)}°C · ${t.undervoltage ? "5V LOW" : "5V OK"}`;

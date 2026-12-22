@@ -372,7 +372,7 @@ def test_5_uart_protocol_and_sensor_bypass():
 def test_6_31_settings_persistence_and_reset():
     cfg = CartConfig()
     all_settings = cfg.settings_dict()
-    assert len(all_settings) == 31, f"Expected exactly 31 persisted settings, got {len(all_settings)}"
+    assert len(all_settings) == 37, f"Expected 37 persisted settings after T1, got {len(all_settings)}"
 
     clean, errors = CartConfig.validate_settings({
         "yolo_conf_threshold": "0,55",
@@ -421,13 +421,21 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
     sup.uart._close_serial()
     sup.uart._try_connect = lambda: False
     sup.start()
+    orig = sup.cfg.settings_dict()
     try:
         # Motor trim & polarity inversion
-        orig = sup.cfg.settings_dict()
         sup.pid.update_gains(motor_trim=0.20, invert_left_motor=True, invert_right_motor=False)
         cal_l, cal_r = sup._apply_motor_calibration(100, 100)
         assert cal_l == -80 and cal_r == 100
-        sup.pid.update_gains(**orig)
+        # Explicit test thresholds so live settings.json cannot break assertions
+        sup.pid.update_gains(
+            obstacle_stop_cm=35,
+            obstacle_slow_cm=75,
+            min_effective_pwm=38,
+            motor_trim=0.0,
+            invert_left_motor=False,
+            invert_right_motor=False,
+        )
 
         sup.set_mode("MANUAL")
         sup.set_sensor_bypass(False)
@@ -495,6 +503,7 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
         sup.uart.set_simulated_distances(None, None, None, None)
         sup.set_mode("STOP")
     finally:
+        sup.pid.update_gains(**orig)
         sup.uart._try_connect = orig_try_connect
     print("[PASS] 7/8 MANUAL front/rear clamp, slowdown, hysteresis, bypass, calibration.")
 
@@ -509,6 +518,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
     sup.uart._try_connect = lambda: False
     sup.start()
     orig_settings = sup.cfg.settings_dict()
+    orig_whitelist = sup.tracker.operator_db.whitelist_only
     client = cart_app.app.test_client()
     try:
         # 1. Main 3-tab UI HTML
@@ -528,8 +538,9 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/api/telemetry")
         assert res.status_code == 200
         telem = res.get_json()
-        assert len(telem["settings"]) == 31
+        assert len(telem["settings"]) == 37
         assert "d1_front" in telem["sensors"] and "d2_rear" in telem["sensors"]
+        assert "distance_confidence" in telem["vision"] and "bearing_deg" in telem["vision"]
 
         res = client.get("/api/logs")
         assert res.status_code == 200
@@ -573,6 +584,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         # 9. Clear logs
         assert client.post("/api/logs/clear").get_json()["ok"] is True
     finally:
+        sup.tracker.operator_db.set_whitelist_only(orig_whitelist)
         sup.pid.update_gains(**orig_settings)
         sup.cfg.save_to_json()
         sup.stop()

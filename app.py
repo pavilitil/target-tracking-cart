@@ -19,7 +19,13 @@ from flask import Flask, Response, jsonify, render_template, request
 from config import CONFIG, CartConfig
 from pid_controller import DualPIDCartController
 from uart_comm import UARTBridge
-from vision_tracker import CameraStream, DetectionResult, PersonTracker, draw_hud_overlay
+from vision_tracker import (
+    CameraStream,
+    DetectionResult,
+    PersonTracker,
+    compute_camera_focal_px,
+    draw_hud_overlay,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -137,13 +143,35 @@ class RobotCartSupervisor:
         self._last_logged_uv: bool = False
         self._last_logged_cam_fault: bool = False
 
-    def _on_scan_125m_calibrate(self, median_bh: int) -> None:
-        bh = max(120, min(440, int(median_bh)))
-        calib_k = round(bh * 1.25, 1)
+    def _calibrate_pitch_from_feet(self, dist_m: float = 1.25) -> Tuple[bool, str, float]:
+        bbox = self.tracker.get_last_raw_bbox()
+        if bbox is None:
+            return False, "Людина не виявлена в кадрі", float(self.cfg.camera_pitch_deg)
+        _x1, _y1, _x2, y2 = bbox
+        h = int(self.cfg.frame_height)
+        w = int(self.cfg.frame_width)
+        if y2 >= (h - 6):
+            return (
+                False,
+                "Ноги не видно у кадрі (нижній край обрізано). Опустіть або нахиліть камеру вниз.",
+                float(self.cfg.camera_pitch_deg),
+            )
+        dist_clamped = max(0.50, min(5.00, float(dist_m)))
+        focal = compute_camera_focal_px(w, float(self.cfg.camera_hfov_deg))
+        a_target = math.atan(float(self.cfg.camera_height_m) / dist_clamped)
+        a_img = math.atan((float(y2) - h * 0.5) / max(1.0, focal))
+        new_pitch = max(-30.0, min(40.0, round(math.degrees(a_img - a_target), 2)))
         with self._lock:
-            self.pid.update_gains(target_box_height_px=bh, distance_calib_k=calib_k)
+            self.pid.update_gains(camera_pitch_deg=new_pitch)
             self.cfg.save_to_json()
-        logger.info("360° scan auto-calibrated 1.25m: target_box_height_px=%d, K=%.1f", bh, calib_k)
+        return True, f"Нахил камери відкалібровано: {new_pitch:+.1f}° (на {dist_clamped:.2f} м)", new_pitch
+
+    def _on_scan_125m_calibrate(self, _median_bh: int) -> None:
+        ok, msg, _pitch = self._calibrate_pitch_from_feet(1.25)
+        if ok:
+            logger.info("Operator scan calibrated camera pitch: %s", msg)
+        else:
+            logger.warning("Operator scan pitch calibration skipped: %s", msg)
 
     def start(self) -> None:
         if self._running:
@@ -336,6 +364,9 @@ class RobotCartSupervisor:
                     "v_box_height": det.v_box_height,
                     "distance_m": det.distance_m,
                     "distance_source": det.distance_source,
+                    "distance_confidence": det.distance_confidence,
+                    "bearing_deg": det.bearing_deg,
+                    "v_distance_mps": det.v_distance_mps,
                     "confidence": det.confidence,
                     "detector": det.detector_name,
                     "target_box_height": self.cfg.target_box_height_px,
@@ -461,13 +492,18 @@ class RobotCartSupervisor:
             prev_loop_time = loop_start
             fps_filtered = 0.90 * fps_filtered + 0.10 * (1.0 / dt)
 
-            frame, demo_bbox = self.camera.read_frame()
-            det = self.tracker.detect(frame, demo_bbox=demo_bbox)
-
             # Sensors: (D1 Front, D2 Rear, D3 Left, D4 Right)
             sensors_cm = self.uart.get_sensors_tuple()
             d1_front, d2_rear, _, _ = sensors_cm
             bypass = self.uart.is_sensor_bypass()
+
+            frame, demo_bbox = self.camera.read_frame()
+            det = self.tracker.detect(
+                frame,
+                demo_bbox=demo_bbox,
+                d1_front_cm=d1_front,
+                sensor_bypass=bypass,
+            )
 
             urgent_stop_now = False
             with self._lock:
@@ -494,10 +530,11 @@ class RobotCartSupervisor:
                             v_box_height=det.v_box_height,
                             posture_state=det.posture_state,
                             sensor_bypass=bypass,
+                            distance_m=det.distance_m,
+                            v_distance_mps=det.v_distance_mps,
+                            distance_source=det.distance_source,
+                            bearing_deg=det.bearing_deg,
                         )
-                        if metrics.get("distance_source") == "FUSED_US" and det.detected:
-                            det.distance_source = "FUSED_US"
-                            det.distance_m = float(metrics.get("fused_distance_m", det.distance_m))
                 elif current_mode == "MANUAL":
                     if loop_start - self._manual_last_cmd_time > 0.60:
                         self._manual_left_pwm = 0
@@ -815,26 +852,23 @@ def api_uart_reconnect():
 
 @app.route("/api/calibrate_distance", methods=["POST"])
 def api_calibrate_distance():
-    with supervisor._lock:
-        det = supervisor._latest_det
-        if not det.detected or det.box_height < 80:
-            return jsonify(
-                {
-                    "ok": False,
-                    "error": "Людина не виявлена в кадрі або занадто далеко (< 80 px)",
-                }
-            ), 400
-        bh = max(120, min(440, int(det.box_height)))
-        calib_k = round(bh * 1.25, 1)
-        supervisor.pid.update_gains(target_box_height_px=bh, distance_calib_k=calib_k)
-        saved = supervisor.cfg.save_to_json()
+    data = request.get_json(silent=True) or {}
+    try:
+        dist_m = float(data.get("distance_m", 1.25))
+        if not math.isfinite(dist_m):
+            raise ValueError("non-finite")
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Некоректна відстань калібрування"}), 400
+    ok, msg, new_pitch = supervisor._calibrate_pitch_from_feet(dist_m)
+    if not ok:
+        return jsonify({"ok": False, "error": msg}), 400
     settings_now = supervisor.cfg.settings_dict()
     return jsonify(
         {
             "ok": True,
-            "saved": saved,
-            "target_box_height_px": bh,
-            "distance_calib_k": calib_k,
+            "message": msg,
+            "camera_pitch_deg": new_pitch,
+            "distance_m": round(max(0.5, min(5.0, dist_m)), 2),
             "settings": settings_now,
             "pid_gains": settings_now,
         }

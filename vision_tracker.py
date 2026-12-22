@@ -6,6 +6,7 @@ occlusion hold, an HSV-histogram operator database (operators.json) and thermal 
 """
 
 import base64
+from collections import deque
 import json
 import logging
 import math
@@ -49,11 +50,14 @@ class DetectionResult:
     bbox: Tuple[int, int, int, int] = (0, 0, 0, 0)  # (x1, y1, x2, y2)
     confidence: float = 0.0
     distance_m: float = 0.0
-    distance_source: str = "CAMERA"  # "CAMERA" | "FUSED_US"
+    distance_source: str = "NONE"  # "US+GROUND" | "US" | "GROUND" | "BBOX_FULL" | "WIDTH" | "NONE"
+    distance_confidence: float = 0.0  # 0.0..1.0 reliability of current distance estimate
+    bearing_deg: float = 0.0       # Horizontal angle from camera optical axis (+ = right)
+    v_distance_mps: float = 0.0    # Distance velocity (m/s) from alpha-beta filter
     detector_name: str = "NONE"
     vx: float = 0.0             # Horizontal velocity (px/s) from 1D Alpha-Beta filter
     v_box_height: float = 0.0   # Bounding-box height rate (px/s) from 1D Alpha-Beta filter
-    occluded: bool = False      # True while coasting through a short occlusion (< 0.4s)
+    occluded: bool = False      # True while coasting through a short occlusion
     target_locked: bool = False # True when manual color lock or whitelist operator match is active
     color_match: float = 0.0    # Dual-zone HSV histogram correlation (0.0..1.0)
     posture_state: str = "STANDING"  # "STANDING" | "CROUCHED" | "CLIPPED_NEAR"
@@ -61,6 +65,88 @@ class DetectionResult:
     operator_id: str = ""
     operator_name: str = ""
     operator_thumb: str = ""
+
+
+def compute_camera_focal_px(width_px: int, hfov_deg: float) -> float:
+    """Horizontal focal length in pixels for a pinhole camera model."""
+    half_fov_rad = math.radians(max(10.0, min(140.0, float(hfov_deg))) * 0.5)
+    return (float(width_px) * 0.5) / max(1e-4, math.tan(half_fov_rad))
+
+
+def compute_bearing_rad(cx: float, width_px: int, focal_px: float) -> float:
+    """Horizontal bearing angle in radians (+ = target is right of center)."""
+    return math.atan((float(cx) - float(width_px) * 0.5) / max(1.0, float(focal_px)))
+
+
+def estimate_distance(
+    bbox: Tuple[int, int, int, int],
+    d1_front_cm: Optional[int],
+    bearing_rad: float,
+    cfg: CartConfig = CONFIG,
+    us_history: Optional[List[int]] = None,
+    sensor_bypass: bool = False,
+) -> Tuple[float, str, float]:
+    """
+    Geometric distance estimator returning (distance_m, source, confidence).
+    Priority:
+      1. US + GROUND weighted average (0.60 * US + 0.40 * GROUND) when both valid
+      2. US (|bearing| <= 10°, median of last 3 samples in 20..300 cm, agrees with cam ±0.6 m)
+      3. GROUND plane from bottom edge (y2 < H - 6, elevation depression > 2°)
+      4. BBOX_FULL (only when both top and bottom edges are inside the frame)
+      5. WIDTH fallback (low confidence)
+    """
+    x1, y1, x2, y2 = bbox
+    w = int(cfg.frame_width)
+    h = int(cfg.frame_height)
+    bw = max(1.0, float(x2 - x1))
+    bh = max(1.0, float(y2 - y1))
+
+    hfov = float(getattr(cfg, "camera_hfov_deg", 53.5))
+    cam_h = float(getattr(cfg, "camera_height_m", 0.19))
+    pitch_rad = math.radians(float(getattr(cfg, "camera_pitch_deg", 0.0)))
+    person_h = float(getattr(cfg, "person_height_m", 1.70))
+    focal = compute_camera_focal_px(w, hfov)
+
+    # 1. Ground-plane estimate using feet edge (y2)
+    d_ground: Optional[float] = None
+    if y2 < (h - 6):
+        alpha = math.atan((float(y2) - h * 0.5) / focal) - pitch_rad
+        if alpha > math.radians(2.0):
+            d_ground = max(0.25, min(12.0, cam_h / math.tan(alpha)))
+
+    # 2. Full-height bbox estimate (only when unclipped top and bottom)
+    d_full: Optional[float] = None
+    if y1 > 6 and y2 < (h - 6) and bh >= 20.0:
+        d_full = max(0.30, min(12.0, (focal * person_h) / bh))
+
+    # 3. Shoulder-width fallback
+    d_width = max(0.30, min(12.0, (focal * 0.45) / bw))
+
+    # 4. Ultrasonic median (rejects wall behind legs if |US - cam| > 0.6 m)
+    d_us: Optional[float] = None
+    if (not sensor_bypass) and abs(math.degrees(bearing_rad)) <= 10.0:
+        samples: List[int] = []
+        if us_history:
+            samples = [int(v) for v in us_history if v is not None and 20 <= int(v) <= 300]
+        elif d1_front_cm is not None and 20 <= int(d1_front_cm) <= 300:
+            samples = [int(d1_front_cm)]
+        if samples:
+            samples_sorted = sorted(samples)
+            us_med_cm = samples_sorted[len(samples_sorted) // 2]
+            cand_us = us_med_cm / 100.0
+            d_cam_ref = d_ground if d_ground is not None else d_full
+            if d_cam_ref is None or abs(cand_us - d_cam_ref) <= 0.60:
+                d_us = cand_us
+
+    if d_us is not None and d_ground is not None:
+        return round(0.60 * d_us + 0.40 * d_ground, 3), "US+GROUND", 0.95
+    if d_us is not None:
+        return round(d_us, 3), "US", 0.90
+    if d_ground is not None:
+        return round(d_ground, 3), "GROUND", 0.80
+    if d_full is not None:
+        return round(d_full, 3), "BBOX_FULL", 0.70
+    return round(d_width, 3), "WIDTH", 0.35
 
 
 def read_cpu_temperature_c() -> float:
@@ -694,6 +780,17 @@ class PersonTracker:
             beta=self.cfg.track_bh_beta,
             max_velocity=800.0,
         )
+        self.dist_filter = AlphaBetaFilter1D(
+            alpha=0.55,
+            beta=0.18,
+            max_velocity=4.0,
+        )
+        self._us_history: deque = deque(maxlen=3)
+        self._last_distance_source: str = "NONE"
+        self._last_distance_conf: float = 0.0
+        self._last_bearing_deg: float = 0.0
+        self._latest_d1_front_cm: Optional[int] = None
+        self._latest_sensor_bypass: bool = False
 
         self._locked_cx: Optional[float] = None
         self._locked_cy: Optional[float] = None
@@ -834,12 +931,21 @@ class PersonTracker:
         with self._lock:
             self.cx_filter.reset()
             self.bh_filter.reset()
+            self.dist_filter.reset()
+            self._us_history.clear()
+            self._last_distance_source = "NONE"
+            self._last_distance_conf = 0.0
+            self._last_bearing_deg = 0.0
             self._locked_cx = None
             self._locked_cy = None
             self._locked_bh = None
             self._locked_bw = None
             self._last_seen_time = None
             self._raw_visible = False
+
+    def get_last_raw_bbox(self) -> Optional[Tuple[int, int, int, int]]:
+        with self._lock:
+            return self._last_raw_bbox
 
     def set_operating_mode(self, mode: str) -> None:
         with self._lock:
@@ -1172,6 +1278,8 @@ class PersonTracker:
         best_pair: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
         best_sim: float = 0.0,
         best_op: Optional[Dict[str, Any]] = None,
+        d1_front_cm: Optional[int] = None,
+        sensor_bypass: bool = False,
     ) -> None:
         with self._lock:
             self._last_det_label = det_label
@@ -1197,19 +1305,15 @@ class PersonTracker:
 
                 aspect_ratio = raw_bw / raw_bh
                 frame_h = self.cfg.frame_height
-                clipped_near = (y1 <= 8 and y2 >= frame_h - 8) or (y1 <= 6 and raw_bw >= 115)
-                target_bh = float(self.cfg.target_box_height_px)
-                if aspect_ratio > 0.65:
+                frame_w = self.cfg.frame_width
+                unclipped = (y1 > 6 and y2 < frame_h - 6)
+                clipped_near = (y1 <= 6 or y2 >= frame_h - 6)
+                if unclipped and aspect_ratio > 0.65:
                     self._last_posture_state = "CROUCHED"
-                    bh_from_width = raw_bw / 0.42
-                    effective_bh = min(target_bh, max(raw_bh, min(1.65 * raw_bh, bh_from_width)))
                 elif clipped_near:
                     self._last_posture_state = "CLIPPED_NEAR"
-                    bh_from_width = raw_bw / 0.42
-                    effective_bh = min(target_bh, max(raw_bh, min(1.50 * raw_bh, bh_from_width)))
                 else:
                     self._last_posture_state = "STANDING"
-                    effective_bh = raw_bh
 
                 if (
                     self._last_seen_time is not None
@@ -1217,11 +1321,27 @@ class PersonTracker:
                 ):
                     self.cx_filter.reset()
                     self.bh_filter.reset()
+                    self.dist_filter.reset()
                     self._locked_cy = None
                     self._locked_bw = None
 
                 filt_cx, _ = self.cx_filter.update(raw_cx, sample_time)
-                filt_bh, _ = self.bh_filter.update(effective_bh, sample_time)
+                filt_bh, _ = self.bh_filter.update(raw_bh, sample_time)
+
+                focal = compute_camera_focal_px(frame_w, float(getattr(self.cfg, "camera_hfov_deg", 53.5)))
+                bearing_rad = compute_bearing_rad(filt_cx, frame_w, focal)
+                dist_raw_m, dist_src, dist_conf = estimate_distance(
+                    raw_bbox,
+                    d1_front_cm=d1_front_cm,
+                    bearing_rad=bearing_rad,
+                    cfg=self.cfg,
+                    us_history=list(self._us_history),
+                    sensor_bypass=sensor_bypass,
+                )
+                self.dist_filter.update(dist_raw_m, sample_time)
+                self._last_distance_source = dist_src
+                self._last_distance_conf = dist_conf
+                self._last_bearing_deg = round(math.degrees(bearing_rad), 2)
 
                 alpha_aux = 0.65
                 if self._locked_cy is None or self._locked_bw is None:
@@ -1267,6 +1387,8 @@ class PersonTracker:
                 locked_cy = self._locked_cy
                 target_pair = self._target_color_pair
                 scan_active = self._scan_active
+                d1_front_cm = self._latest_d1_front_cm
+                sensor_bypass = self._latest_sensor_bypass
                 self._frame_event.clear()
 
             # Sleep AI completely in SLEEP_IDLE (STOP + no viewer + no scan) on real camera
@@ -1302,6 +1424,8 @@ class PersonTracker:
                 best_pair=best_pair,
                 best_sim=best_sim,
                 best_op=best_op,
+                d1_front_cm=d1_front_cm,
+                sensor_bypass=sensor_bypass,
             )
 
             # Thermal throttling and eco pacing on real camera frames (interruptible on mode/scan/stop)
@@ -1357,7 +1481,14 @@ class PersonTracker:
                 sy1 = max(0, cy_int - bh_int // 2)
                 sx2 = min(w - 1, cx_int + bw_int // 2)
                 sy2 = min(h - 1, cy_int + bh_int // 2)
-                dist_m = round(self.cfg.distance_calib_k / max(30.0, float(bh_int)), 2)
+                pred_d, v_dist = self.dist_filter.predict(
+                    now,
+                    decay_tau=self.cfg.occlusion_decay_tau_s,
+                    max_horizon=self.cfg.track_predict_horizon_s,
+                )
+                dist_m = round(max(0.20, min(12.0, pred_d)), 2) if pred_d is not None else 0.0
+                focal = compute_camera_focal_px(w, float(getattr(self.cfg, "camera_hfov_deg", 53.5)))
+                bearing_deg = round(math.degrees(compute_bearing_rad(cx_val, w, focal)), 2)
 
                 return DetectionResult(
                     detected=True,
@@ -1368,7 +1499,10 @@ class PersonTracker:
                     bbox=(sx1, sy1, sx2, sy2),
                     confidence=round(self._last_conf, 2),
                     distance_m=dist_m,
-                    distance_source="CAMERA",
+                    distance_source=self._last_distance_source,
+                    distance_confidence=round(self._last_distance_conf, 2),
+                    bearing_deg=bearing_deg,
+                    v_distance_mps=round(v_dist, 3),
                     detector_name=det_label,
                     vx=round(vx, 2),
                     v_box_height=round(v_bh, 2),
@@ -1393,6 +1527,11 @@ class PersonTracker:
                     decay_tau=self.cfg.occlusion_decay_tau_s,
                     max_horizon=self.cfg.target_lost_timeout_s,
                 )
+                pred_d, v_dist = self.dist_filter.predict(
+                    now,
+                    decay_tau=self.cfg.occlusion_decay_tau_s,
+                    max_horizon=self.cfg.target_lost_timeout_s,
+                )
                 cx_val = pred_cx if pred_cx is not None else (self._locked_cx or w * 0.5)
                 bh_val = pred_bh if pred_bh is not None else (self._locked_bh or 200.0)
                 cy_val = self._locked_cy if self._locked_cy is not None else h * 0.5
@@ -1407,7 +1546,9 @@ class PersonTracker:
                 sy1 = max(0, cy_int - bh_int // 2)
                 sx2 = min(w - 1, cx_int + bw_int // 2)
                 sy2 = min(h - 1, cy_int + bh_int // 2)
-                dist_m = round(self.cfg.distance_calib_k / max(30.0, float(bh_int)), 2)
+                dist_m = round(max(0.20, min(12.0, pred_d)), 2) if pred_d is not None else 0.0
+                focal = compute_camera_focal_px(w, float(getattr(self.cfg, "camera_hfov_deg", 53.5)))
+                bearing_deg = round(math.degrees(compute_bearing_rad(cx_val, w, focal)), 2)
                 decay = math.exp(-elapsed_since_seen / max(0.05, self.cfg.occlusion_decay_tau_s))
 
                 return DetectionResult(
@@ -1419,7 +1560,10 @@ class PersonTracker:
                     bbox=(sx1, sy1, sx2, sy2),
                     confidence=round(self._last_conf * decay, 2),
                     distance_m=dist_m,
-                    distance_source="CAMERA",
+                    distance_source=self._last_distance_source,
+                    distance_confidence=round(self._last_distance_conf * decay, 2),
+                    bearing_deg=bearing_deg,
+                    v_distance_mps=round(v_dist, 3),
                     detector_name=det_label,
                     vx=round(vx, 2),
                     v_box_height=round(v_bh, 2),
@@ -1435,6 +1579,10 @@ class PersonTracker:
 
             self.cx_filter.reset()
             self.bh_filter.reset()
+            self.dist_filter.reset()
+            self._last_distance_source = "NONE"
+            self._last_distance_conf = 0.0
+            self._last_bearing_deg = 0.0
             self._locked_cx = None
             self._locked_cy = None
             self._locked_bh = None
@@ -1458,6 +1606,8 @@ class PersonTracker:
         frame: np.ndarray,
         demo_bbox: Optional[Tuple[int, int, int, int]] = None,
         now: Optional[float] = None,
+        d1_front_cm: Optional[int] = None,
+        sensor_bypass: bool = False,
     ) -> DetectionResult:
         if now is None:
             now = time.monotonic()
@@ -1467,6 +1617,10 @@ class PersonTracker:
             self._latest_frame = frame
             self._latest_demo_bbox = demo_bbox
             self._latest_frame_time = now
+            self._latest_d1_front_cm = d1_front_cm
+            self._latest_sensor_bypass = bool(sensor_bypass)
+            if d1_front_cm is not None:
+                self._us_history.append(int(d1_front_cm))
             self._submitted_seq += 1
             target_seq = self._submitted_seq
             self._result_event.clear()
@@ -1571,8 +1725,9 @@ def draw_hud_overlay(
             tag = f"ID:{det.operator_name.encode('ascii', 'ignore').decode() or 'OP'} {det.confidence:.0%}"
         else:
             tag = f"PERSON {det.confidence:.0%}"
-        src_tag = "US" if det.distance_source == "FUSED_US" else "CAM"
-        label = f"{tag} | {det.distance_m:.2f}m ({src_tag})"
+        src_tag = det.distance_source or "NONE"
+        conf_pct = int(round(det.distance_confidence * 100))
+        label = f"{tag} | {det.distance_m:.2f}m {src_tag} {conf_pct}%"
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)
         ly = max(y1 - 8, th + 16)
         cv2.rectangle(out, (x1, ly - th - 6), (x1 + tw + 10, ly + 4), (18, 20, 26), -1)
