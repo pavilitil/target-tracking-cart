@@ -1080,6 +1080,33 @@ def api_esp32_flash():
     return jsonify({"ok": True, "message": "Перепрошивка ESP32 запущена — дивіться журнал діагностики"})
 
 
+@app.route("/api/system/poweroff", methods=["POST"])
+def api_system_poweroff():
+    with supervisor._lock:
+        if supervisor.mode != "STOP":
+            return jsonify({"ok": False, "error": "Вимкнення дозволено лише в режимі STOP"}), 409
+    supervisor.uart.send_immediate_stop()
+    try:
+        proc = subprocess.run(
+            ["sudo", "-n", "/usr/bin/systemctl", "poweroff"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if proc.returncode != 0:
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": "Потрібно одноразово виконати sudo ./tools/setup_sd_protect.sh",
+                    "detail": (proc.stderr or proc.stdout).strip(),
+                }
+            ), 503
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Не вдалося вимкнути: {exc}"}), 503
+    logger.warning("System poweroff triggered via Web UI.")
+    return jsonify({"ok": True, "message": "Raspberry Pi вимикається... Зачекайте 15 с перед відключенням живлення."})
+
+
 @app.route("/api/calibrate_distance", methods=["POST"])
 def api_calibrate_distance():
     data = request.get_json(silent=True) or {}

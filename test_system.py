@@ -647,8 +647,9 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.post("/api/operators/whitelist", json={"whitelist_only": False})
         assert res.status_code == 200 and res.get_json()["whitelist_only"] is False
 
-        # 7. Mode switching & Turn Calibration
+        # 7. Mode switching, Turn Calibration & Poweroff STOP guard
         assert client.post("/api/mode", json={"mode": "MANUAL"}).get_json()["mode"] == "MANUAL"
+        assert client.post("/api/system/poweroff").status_code == 409
         assert client.post("/api/manual", json={"x": 0.2, "y": 0.5, "max_pwm": 150}).status_code == 200
         assert client.post("/api/calibrate_turn/start").get_json()["turn_calibration"]["active"] is True
         assert client.post("/api/calibrate_turn/cancel").get_json()["turn_calibration"]["active"] is False

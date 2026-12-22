@@ -431,6 +431,21 @@ async function flashEsp32() {
   }
 }
 
+async function poweroffRpi() {
+  if (currentMode !== "STOP") {
+    alert("Переведіть візок у режим STOP перед вимкненням Raspberry Pi.");
+    return;
+  }
+  if (!confirm("Вимкнути Raspberry Pi (безпечно для SD-карти)?")) return;
+  if (!confirm("Точно вимкнути живлення Raspberry Pi зараз?")) return;
+  try {
+    const res = await apiPost("/api/system/poweroff", {});
+    showSettingsToast(res.ok ? (res.message || "Вимикається...") : (res.error || "Помилка вимкнення"));
+  } catch (err) {
+    console.error("Poweroff error:", err);
+  }
+}
+
 async function toggleSensorBypass() {
   try {
     const res = await apiPost("/api/sensor_bypass", { bypass: !sensorBypass });
