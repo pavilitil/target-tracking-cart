@@ -4,10 +4,11 @@
 
 ## Залізо
 
-- **Master:** Raspberry Pi 4 (Debian 64-bit) + CSI-камера Waveshare OV5647 (`640x480 @ 30 FPS`; кут огляду в конфігу `60.6°` не підтверджений даташитом — стандартний OV5647 має ~53.5° по горизонталі).
-- **Slave:** ESP32 DevKit V1 (30-pin), підключення по USB UART (`/dev/ttyUSB0`, `115200 baud`).
+- **Master:** Raspberry Pi 4 (Debian 64-bit) + CSI-камера Waveshare OV5647 (`640x480 @ 30 FPS`; стандартний OV5647 має `53.5°` HFOV, на поточному екземплярі візка виміряно `65 см` на `1.00 м` → **`36.0°` HFOV**, висота об'єктива `0.14 м`, нахил `~+20°`).
+- **Шасі:** 4WD skid-steer, колеса `Ø105 мм`, база `29 см`, колія `22.5 см`.
+- **Slave:** ESP32 DevKit V1 (30-pin), підключення по USB UART (`/dev/ttyUSB0`, `115200 baud`, відкриття без скидання `dtr=False, rts=False`).
 - **Привід:** 2× L298N (2 кГц PWM) + 4× JGY-370 12V 160 RPM (4WD).
-- **Датчики:** 4× `HC-SR04` — D1 спереду, D2 ззаду, D3 зліва, D4 справа.
+- **Датчики:** усі 4 — `HC-SR04` (5V): D1 спереду, D2 ззаду, D3 зліва, D4 справа. **Увага:** входи ESP32 не толерантні до 5V, тому на кожній лінії `ECHO` потрібен резисторний дільник `1 кОм + 2 кОм` на `GND` (на поточному стенді дільники ще не встановлені — варто додати).
 
 Детальна розпіновка й обмеження живлення/GPIO — у [PINOUT.md](PINOUT.md).
 
@@ -151,19 +152,48 @@ type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh pi@pi.local "mkdir -p ~/.ssh && 
   sudo systemctl restart robot-cart.service
   ```
 
-## Прошивка ESP32
+## Прошивка ESP32 (v2.0.0) та скрипти налаштування
 
-Скетч лежить у [esp32_firmware/esp32_slave/esp32_slave.ino](esp32_firmware/esp32_slave/esp32_slave.ino) (плата `ESP32 Dev Module`). Підтримує ESP32 Arduino Core v2.x і v3.x, блокування руху вперед/назад при дистанції `<= 35 см` (гістерезис до `42 см`), watchdog `400 мс` і стендовий байпас `<CMD,L,R,1>`.
+Скетч лежить у [esp32_firmware/esp32_slave/esp32_slave.ino](esp32_firmware/esp32_slave/esp32_slave.ino) (`FW_VERSION = "2.0.0"`, плата `ESP32 Dev Module`). Підтримує ESP32 Arduino Core v2.x/v3.x/v4.x, живі пороги через `<CFG,stop,rel,min_pwm,accel,decel,estop,wd_ms>` (`stop` не нижче `10 см`), запит стану `<GETINFO>` / `<INFO,...>`, швидке гальмування лише на сповільненні (`slewStep`), watchdog `400 мс` і стендовий байпас `<CMD,L,R,1>` (з автоскиданням через 60 с на RPi).
+
+### Перепрошивка ESP32 самою Raspberry Pi
+
+```bash
+./tools/flash_esp32.sh /dev/ttyUSB0
+```
+
+Скрипт зупиняє `robot-cart.service`, компілює та прошиває скетч через `arduino-cli`, перевіряє відповідь `<INFO,FW=2.0.0,...>` і запускає сервіс назад. Також є кнопка «Оновити прошивку ESP32» у вкладці «Система» (працює лише в режимі `STOP`).
+
+### Мережа без інтернету (AP-фолбек + QR-код)
+
+```bash
+sudo ./tools/setup_network.sh
+```
+
+Налаштовує пріоритет домашнього Wi-Fi (`100`), створює резервну точку доступу `CART-AP` (`192.168.4.1/24`, пріоритет `10`, **без** миттєвої активації, пароль вводиться інтерактивно і не потрапляє в git), hostname `cart` (`http://cart.local/`) і перенаправлення портів `80 → 5000` через `nftables`. У вкладці «Система» відображається режим мережі та локально згенерований QR-код (без CDN).
+
+### Захист SD-карти (Рівень 1)
+
+```bash
+sudo ./tools/setup_sd_protect.sh
+```
+
+Встановлює вузьке sudoers-правило лише для `systemctl poweroff` (кнопка «Вимкнути Малину» в UI), додає `dtoverlay=gpio-shutdown` (кнопка на `GPIO3 ↔ GND`), переводить `journald` у `Storage=volatile` і синхронізує `robot-cart.service`.
+
+### Опційний PIN-захист адміністративних дій
+
+Задайте змінну середовища `CART_ADMIN_PIN` (наприклад, у `robot-cart.service`), щоб захистити `/api/settings`, `/api/settings/reset`, `/api/sensor_bypass`, `/api/system/poweroff` та `/api/esp32/flash`.
 
 ## Структура
 
 | Файл | Опис |
 | :--- | :--- |
-| `app.py` | Цикл керування (30 FPS), Flask-сервер (`:5000`), REST API та PWA-маніфест |
-| `config.py` | 31 параметр системи, збереження в `settings.json`, валідація та скидання |
-| `vision_tracker.py` | Захоплення відео (`Picamera2` / OpenCV / `DEMO_SIMULATOR`), `YOLOv8n-NCNN`, Alpha-Beta фільтр, HSV Re-ID (`operators.json`), контроль нагріву CPU |
-| `pid_controller.py` | Два ПІД-регулятори (курс і дистанція), `FUSED_US`, обхід кутів (`PASS_CORNER`), розворот пошуку (`SEARCH_PIVOT`), блокування руху по датчиках |
-| `uart_comm.py` | Протокол `<CMD,L,R[,1]>` / `<STAT,D1,D2,D3,D4,STATE>`, пріоритетний `STOP`, автоперепідключення |
-| `templates/`, `static/` | Web UI / PWA з трьома вкладками (пульт, датчики, система), радаром, джойстиком і діагностикою |
-| `esp32_firmware/esp32_slave/` | Прошивка ESP32 для L298N (2 кГц PWM) та ультразвукових датчиків |
-| `test_system.py` | Набір юніт- та API-тестів |
+| `app.py` | Цикл керування (30 FPS), Flask-сервер (`:5000`), REST API (`/api/network`, `/api/video_mode`, `/api/calibrate_turn/*`, `/api/esp32/flash`, `/api/system/poweroff`), PWA-маніфест і `/sw.js` |
+| `config.py` | 36 персистентних параметрів (`settings.json`), валідація (включно з `obstacle_stop_cm >= 10`, `camera_hfov_deg` `25..120°`), `allow_simulation="auto"` |
+| `vision_tracker.py` | `Picamera2`/OpenCV/`DEMO_SIMULATOR`, `YOLOv8n-NCNN`, геометрична оцінка дистанції (`US+GROUND → US → GROUND → BBOX_FULL → WIDTH`), `VisualYawEstimator` (`phaseCorrelate`), HSV Re-ID (`operators.json`), контроль CPU |
+| `pid_controller.py` | Пропорційний регулятор швидкості в метрах (`kp_lin`/`kd_lin`, лінеаризація мертвої зони), пропорційне кермо по куту цілі (`steer_kp_deg`, `steer_lead_s`, кривизна `k_curve` без реверсу внутрішнього борту), покроковий пошук `LOOK` (≤ 90°) |
+| `uart_comm.py` | Протокол `<CMD>`, `<STAT>`, `<CFG>`/`<CFGACK>`, `<GETINFO>`/`<INFO>`, відкриття порту без ресету (`dtr=False, rts=False`), fail-safe `ESP_DISCONNECTED` на реальній RPi |
+| `templates/`, `static/` | Web UI / PWA (3 вкладки, офлайн-банер, локальний QR `qrcode.js`, Service Worker `sw.js`, економний відеопотік `480×360`, кнопка `СТОП ≥ 56 px`, `seq` + `AbortController` у ручному режимі) |
+| `esp32_firmware/esp32_slave/` | Прошивка ESP32 v2.0.0 для 2× L298N (2 кГц PWM) та 4× HC-SR04 |
+| `tools/` | `flash_esp32.sh`, `setup_network.sh`, `setup_sd_protect.sh` |
+| `test_system.py` | 9 наборів автоматизованих тестів (включно з геометрією, замкненим контуром керма й `VisualYawEstimator`) |
