@@ -63,7 +63,7 @@ nmcli con add \
   ipv4.addresses "$AP_IP" \
   connection.autoconnect-priority 10
 
-echo "Setting hostname to 'cart' and enabling avahi-daemon (cart.local)..."
+echo "Setting hostname to 'cart', enabling avahi-daemon (cart.local), and adding AP DNS entry..."
 hostnamectl set-hostname cart
 if grep -qE '^127\.0\.1\.1\s' /etc/hosts; then
   sed -i -E 's/^127\.0\.1\.1\s.*/127.0.1.1\tcart/' /etc/hosts
@@ -71,6 +71,14 @@ else
   printf '127.0.1.1\tcart\n' >> /etc/hosts
 fi
 systemctl enable --now avahi-daemon
+
+# Ensure `http://cart.local` and `http://cart` resolve via regular DNS in CART-AP mode too
+# (works even on older Android devices without mDNS)
+mkdir -p /etc/NetworkManager/dnsmasq-shared.d
+cat > /etc/NetworkManager/dnsmasq-shared.d/cart.conf <<'DNS'
+address=/cart.local/192.168.4.1
+address=/cart/192.168.4.1
+DNS
 
 echo "Configuring persistent port 80 -> 5000 redirect in /etc/nftables.conf..."
 NFT_TMP="$(mktemp)"
@@ -85,7 +93,7 @@ table ip cart_nat {
     }
     chain output {
         type nat hook output priority -100; policy accept;
-        ip daddr 127.0.0.1 tcp dport 80 redirect to :5000
+        fib daddr type local tcp dport 80 redirect to :5000
     }
 }
 NFT
