@@ -657,8 +657,6 @@ function updateQuickTuneReadouts() {
     const cm = Number(stopEl.value);
     const el = document.getElementById("qt-val-stop");
     if (el) el.textContent = `${cm} см`;
-    const hint = document.getElementById("qt-stop-hint");
-    if (hint) hint.classList.toggle("hidden", cm >= 35);
   }
   if (slowEl) {
     const cm = Number(slowEl.value);
@@ -1078,6 +1076,23 @@ async function pollTelemetry() {
     if (d.turn_calibration) renderTurnCalibrationUI(d.turn_calibration);
 
     // Sensors tab
+    const fwBadge = document.getElementById("esp-fw-sync-badge");
+    if (fwBadge) {
+      if (s.simulation) {
+        fwBadge.textContent = "Симуляція ESP32";
+      } else if (s.uart_connected && !s.fw_version && s.cfg_sync_status === "UNSUPPORTED") {
+        fwBadge.textContent = "Стара прошивка: пороги з UI не діють на ESP32";
+      } else if (s.uart_connected && s.cfg_synced && s.fw_version) {
+        fwBadge.textContent = `ESP32 v${s.fw_version} · поріг ${s.esp_cfg_stop_cm ?? stopCm} см ✓`;
+      } else if (s.uart_connected && s.fw_version) {
+        fwBadge.textContent = `ESP32 v${s.fw_version} · ⚠ не підтверджено`;
+      } else if (!s.uart_connected) {
+        fwBadge.textContent = "ESP32 не підключено";
+      } else {
+        fwBadge.textContent = "Синхронізація ESP32...";
+      }
+    }
+
     const radEsp = document.getElementById("radar-esp-badge");
     if (radEsp) {
       radEsp.textContent = `ESP32: ${s.esp_state || "OK"}`;

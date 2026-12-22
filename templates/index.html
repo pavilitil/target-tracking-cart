@@ -435,13 +435,14 @@
                   <span class="qt-label">Стоп перед перешкодою (УЗ)</span>
                   <span class="qt-val mono-small" id="qt-val-stop">35 см</span>
                 </div>
-                <input type="range" class="qt-slider" id="qt-obs-stop" min="15" max="80" step="1" value="35">
+                <input type="range" class="qt-slider" id="qt-obs-stop" min="10" max="80" step="1" value="35">
                 <div class="qt-presets">
+                  <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_stop_cm', 15)">15 см</button>
                   <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_stop_cm', 25)">25 см</button>
                   <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_stop_cm', 35)">35 см</button>
                   <button type="button" class="qt-chip" onclick="applyQuickSetting('obstacle_stop_cm', 50)">50 см</button>
-                  <span class="qt-hint hidden" id="qt-stop-hint">ESP32 мін. 35 см</span>
                 </div>
+                <div class="qt-hint" id="esp-fw-sync-badge">Симуляція ESP32</div>
               </div>
 
               <div class="qt-item">
@@ -486,7 +487,7 @@
               </label>
               <label class="field">
                 <span>Стоп перед/зад (см)</span>
-                <input type="number" step="1" min="15" max="80" data-key="obstacle_stop_cm" value="35">
+                <input type="number" step="1" min="10" max="80" data-key="obstacle_stop_cm" value="35">
               </label>
               <label class="field">
                 <span>Сповільнення (см)</span>

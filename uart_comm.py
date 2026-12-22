@@ -25,6 +25,12 @@ class UARTBridge:
     STAT_PATTERN = re.compile(
         r"<STAT,(\d+),(\d+),(\d+),(\d+),([A-Z0-9_]+)>"
     )
+    INFO_PATTERN = re.compile(
+        r"<INFO,FW=([^,>]+),STOP=(\d+),REL=(\d+),MINPWM=(\d+),WD=(\d+)>"
+    )
+    CFGACK_PATTERN = re.compile(
+        r"<CFGACK,(\d+),(\d+),(\d+),([0-9.]+),([0-9.]+),([0-9.]+),(\d+)>"
+    )
 
     def __init__(self, config: CartConfig = CONFIG) -> None:
         self.cfg = config
@@ -55,6 +61,17 @@ class UARTBridge:
         self._connect_time: float = 0.0
         self._tx_count: int = 0
         self._rx_count: int = 0
+
+        # ESP32 v2.0.0 runtime config & INFO sync state
+        self._fw_version: Optional[str] = None
+        self._esp_cfg_stop_cm: Optional[int] = None
+        self._esp_cfg_rel_cm: Optional[int] = None
+        self._esp_cfg_min_pwm: Optional[int] = None
+        self._esp_cfg_wd_ms: Optional[int] = None
+        self._cfg_synced: bool = False
+        self._cfg_sync_status: str = "SIM"
+        self._cfg_ack_event = threading.Event()
+        self._needs_cfg_sync: bool = False
 
     def start(self) -> None:
         if self._running:
@@ -190,7 +207,78 @@ class UARTBridge:
                 "last_tx": self._last_tx_frame,
                 "tx_count": self._tx_count,
                 "rx_count": self._rx_count,
+                "fw_version": self._fw_version,
+                "esp_cfg_stop_cm": self._esp_cfg_stop_cm,
+                "esp_cfg_rel_cm": self._esp_cfg_rel_cm,
+                "esp_cfg_min_pwm": self._esp_cfg_min_pwm,
+                "esp_cfg_wd_ms": self._esp_cfg_wd_ms,
+                "cfg_synced": self._cfg_synced,
+                "cfg_sync_status": "SIM" if self._simulation_mode else self._cfg_sync_status,
             }
+
+    def request_info(self) -> bool:
+        """Sends <GETINFO> to ESP32 to query firmware version and active thresholds."""
+        with self._lock:
+            ser = self._ser
+        if ser is None:
+            return False
+        try:
+            with self._serial_write_lock:
+                ser.write(b"<GETINFO>\n")
+            return True
+        except Exception:
+            return False
+
+    def sync_esp32_config(
+        self,
+        cfg: Optional[CartConfig] = None,
+        retries: int = 3,
+        timeout_s: float = 0.30,
+    ) -> bool:
+        """
+        Sends <CFG,stop,rel,min_pwm,accel,decel,estop,wd_ms> to ESP32 v2.x and waits for
+        <CFGACK,...> up to `retries` times. Safe no-op in simulation mode.
+        """
+        target_cfg = cfg if cfg is not None else self.cfg
+        with self._lock:
+            if self._simulation_mode or not self._connected or self._ser is None:
+                self._cfg_sync_status = "SIM" if self._simulation_mode else "PENDING"
+                self._cfg_synced = False
+                return False
+            self._cfg_sync_status = "PENDING"
+            ser = self._ser
+
+        stop_cm = max(10, min(80, int(target_cfg.obstacle_stop_cm)))
+        rel_cm = max(stop_cm + 3, min(120, stop_cm + 7))
+        min_pwm = max(0, min(120, int(target_cfg.min_effective_pwm)))
+        accel = max(1, min(60, int(round(float(target_cfg.soft_ramp_accel_step) * 0.3))))
+        decel = max(1, min(60, int(round(float(target_cfg.soft_ramp_decel_step) * 0.35))))
+        estop = 45
+        wd_ms = 400
+        frame = f"<CFG,{stop_cm},{rel_cm},{min_pwm},{accel},{decel},{estop},{wd_ms}>\n"
+
+        for _ in range(max(1, int(retries))):
+            self._cfg_ack_event.clear()
+            try:
+                with self._serial_write_lock:
+                    ser.write(frame.encode("ascii"))
+                with self._lock:
+                    self._last_tx_frame = frame.strip()
+                    self._tx_count += 1
+            except Exception:
+                break
+            if self._cfg_ack_event.wait(timeout=timeout_s):
+                with self._lock:
+                    self._cfg_synced = True
+                    self._cfg_sync_status = "SYNCED"
+                logger.info("ESP32 config synced: %s", frame.strip())
+                return True
+
+        with self._lock:
+            self._cfg_synced = False
+            self._cfg_sync_status = "UNSUPPORTED" if self._fw_version is None else "FAILED"
+        logger.warning("ESP32 config sync not acknowledged (%s)", self._cfg_sync_status)
+        return False
 
     def get_sensors_tuple(self) -> Tuple[int, int, int, int]:
         """Returns (d1_front, d2_rear, d3_left, d4_right) in centimeters."""
@@ -225,6 +313,10 @@ class UARTBridge:
                     self._simulation_mode = False
                     self._connect_time = time.monotonic()
                     self._esp_state = "OK"
+                    self._fw_version = None
+                    self._cfg_synced = False
+                    self._cfg_sync_status = "PENDING"
+                    self._needs_cfg_sync = True
                 logger.info(
                     "Connected to ESP32 Slave on %s @ %d baud",
                     port,
@@ -258,6 +350,32 @@ class UARTBridge:
                 pass
 
     def _parse_line(self, line: str) -> None:
+        info_match = self.INFO_PATTERN.search(line)
+        if info_match:
+            with self._lock:
+                self._fw_version = info_match.group(1).strip()
+                self._esp_cfg_stop_cm = int(info_match.group(2))
+                self._esp_cfg_rel_cm = int(info_match.group(3))
+                self._esp_cfg_min_pwm = int(info_match.group(4))
+                self._esp_cfg_wd_ms = int(info_match.group(5))
+                self._last_rx_time = time.monotonic()
+                self._rx_count += 1
+            return
+
+        cfg_match = self.CFGACK_PATTERN.search(line)
+        if cfg_match:
+            with self._lock:
+                self._esp_cfg_stop_cm = int(cfg_match.group(1))
+                self._esp_cfg_rel_cm = int(cfg_match.group(2))
+                self._esp_cfg_min_pwm = int(cfg_match.group(3))
+                self._esp_cfg_wd_ms = int(cfg_match.group(7))
+                self._cfg_synced = True
+                self._cfg_sync_status = "SYNCED"
+                self._last_rx_time = time.monotonic()
+                self._rx_count += 1
+            self._cfg_ack_event.set()
+            return
+
         if line.startswith("<STAT,") and line.endswith(">"):
             parts = line[6:-1].split(",")
             if len(parts) == 5 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit() and parts[3].isdigit():
@@ -346,6 +464,17 @@ class UARTBridge:
                 continue
 
             # Hardware UART mode
+            with self._lock:
+                do_sync = self._needs_cfg_sync
+                if do_sync:
+                    self._needs_cfg_sync = False
+            if do_sync:
+                threading.Thread(
+                    target=lambda: (self.request_info(), self.sync_esp32_config()),
+                    name="ESP32CfgSync",
+                    daemon=True,
+                ).start()
+
             ser_in_use = None
             try:
                 if urgent or (now - last_tx >= tx_period):

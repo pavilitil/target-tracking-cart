@@ -49,17 +49,23 @@ constexpr uint8_t TRIG_PINS[NUM_SENSORS] = {16, 18, 19, 17};
 constexpr uint8_t ECHO_PINS[NUM_SENSORS] = {34, 36, 39, 35}; // Input-only GPIOs
 
 // Control, PWM and safety constants
+constexpr const char* FW_VERSION        = "2.0.0";
 constexpr uint32_t SERIAL_BAUD        = 115200;
 constexpr uint32_t PWM_FREQ_HZ        = 2000;  // 2 kHz PWM; keeps L298N switching losses (heating) low
 constexpr uint8_t  PWM_RESOLUTION     = 8;     // 8-bit: 0..255
 constexpr int16_t  MAX_PWM            = 255;
-constexpr int16_t  MIN_STARTING_PWM   = 35;    // Deadzone threshold for 4x JGY-370 via L298N (~2V drop)
 
-// Slew-rate limiter (ramp for the 5-10 kg load, protects the worm gearboxes)
+// Control loop timing
 constexpr uint32_t CONTROL_LOOP_MS    = 10;    // 100 Hz internal motor update loop
-constexpr float    SLEW_ACCEL_PER_STEP = 6.0f; // ~600 PWM/sec (~0.42s from 0 to 255)
-constexpr float    SLEW_DECEL_PER_STEP = 10.0f;// ~1000 PWM/sec (~0.25 s stop)
-constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/watchdog
+
+// Runtime-configurable safety & ramp thresholds (updated via <CFG,...>, clamped to safe bounds)
+uint16_t cfgStopCm     = 35;    // 10..80 cm: hard stop forward (D1) & reverse (D2)
+uint16_t cfgReleaseCm  = 42;    // stop+3..120 cm: hysteresis release (+7 cm default)
+int16_t  cfgMinPwm     = 35;    // 0..120: deadzone threshold for 4x JGY-370 via L298N
+float    cfgAccelStep  = 6.0f;  // 1..60 PWM / 10ms tick (~0.42s 0->255)
+float    cfgDecelStep  = 10.0f; // 1..60 PWM / 10ms tick (~0.25s stop)
+float    cfgEstopStep  = 45.0f; // 1..60 PWM / 10ms tick (deceleration ONLY)
+uint32_t cfgWatchdogMs = 400;   // 200..1000 ms: stop motors if RPi goes silent
 
 // Hardware motor polarity inversion (applied AFTER front/rear obstacle interlock!).
 // Matches current 4WD L298N chassis wiring so UART <CMD,+L,+R> ALWAYS means physical forward
@@ -68,13 +74,10 @@ constexpr float    SLEW_ESTOP_PER_STEP = 45.0f;// Fast ramp-down on obstacle/wat
 constexpr bool INVERT_LEFT_MOTOR  = true;
 constexpr bool INVERT_RIGHT_MOTOR = true;
 
-// Safety and timing thresholds
-constexpr uint16_t OBSTACLE_STOP_CM   = 35;    // Instant stop forward (D1 <= 35) & reverse (D2 <= 35)
-constexpr uint16_t OBSTACLE_RELEASE_CM = 42;   // Hysteresis release threshold (+7 cm anti-bounce)
-constexpr uint16_t OBSTACLE_CONFIRM_MARGIN_CM = 6; // Confirm leg hit if 25ms re-ping <= 41 cm
+// Static timing & sensor constants
+constexpr uint16_t OBSTACLE_CONFIRM_MARGIN_CM = 6; // Confirm leg hit if 25ms re-ping <= stop+6 cm
 constexpr uint16_t MAX_DISTANCE_CM    = 400;   // Sensor cap when no echo returned
 constexpr uint32_t PULSE_TIMEOUT_US   = 18000; // ~300 cm max wait (18 ms) to keep loop fast
-constexpr uint32_t WATCHDOG_TIMEOUT_MS = 400;  // Stop motors if no command for > 400 ms
 constexpr uint32_t SENSOR_INTERVAL_MS = 25;    // Read one ultrasonic sensor every 25 ms
 constexpr uint32_t TELEMETRY_PERIOD_MS = 50;   // Send <STAT,...> at 20 Hz
 constexpr uint8_t  SENSOR_FAULT_MISSES = 8;    // Consecutive triggers with no ECHO rising edge -> fault
@@ -115,7 +118,7 @@ bool     rearLatched       = false;
 bool     sensorBypass      = false;
 uint16_t pendingHitCm[NUM_SENSORS] = {200, 200, 200, 200};
 
-char     rxBuf[48];
+char     rxBuf[64];
 uint8_t  rxIdx             = 0;
 bool     rxInFrame         = false;
 
@@ -161,7 +164,7 @@ void applySingleMotorPWM(int16_t pwm, bool invertDir, uint8_t rpwmPin, uint8_t r
     pwm = -pwm;
   }
 
-  if (abs(pwm) < MIN_STARTING_PWM) {
+  if (abs(pwm) < cfgMinPwm) {
     writePWMChannel(rpwmPin, rpwmCh, 0);
     writePWMChannel(lpwmPin, lpwmCh, 0);
     return;
@@ -182,11 +185,12 @@ float slewStep(float currentVal, float targetVal, bool emergencyBrake) {
     return targetVal;
   }
 
-  float maxStep = SLEW_ACCEL_PER_STEP;
-  if (emergencyBrake) {
-    maxStep = SLEW_ESTOP_PER_STEP;
-  } else if (fabs(targetVal) < fabs(currentVal) || (targetVal * currentVal < 0.0f)) {
-    maxStep = SLEW_DECEL_PER_STEP;
+  // Apply fast estop ramp ONLY while decelerating (|target| < |current| or sign reversal);
+  // acceleration always uses the normal gentle ramp.
+  bool isDecel = (fabs(targetVal) < fabs(currentVal)) || (targetVal * currentVal < 0.0f);
+  float maxStep = cfgAccelStep;
+  if (isDecel) {
+    maxStep = emergencyBrake ? cfgEstopStep : cfgDecelStep;
   }
 
   if (diff > maxStep) {
@@ -200,8 +204,8 @@ float slewStep(float currentVal, float targetVal, bool emergencyBrake) {
 void updateMotors() {
   uint32_t now = millis();
 
-  // Watchdog (400 ms): stays tripped until the first valid RPi command arrives
-  if (!hasReceivedCmd || (now - lastCmdTimeMs > WATCHDOG_TIMEOUT_MS)) {
+  // Watchdog: stays tripped until the first valid RPi command arrives
+  if (!hasReceivedCmd || (now - lastCmdTimeMs > cfgWatchdogMs)) {
     watchdogTripped = true;
     sensorBypass    = false;
     targetLeftPWM   = 0;
@@ -211,14 +215,14 @@ void updateMotors() {
   }
 
   // Front (D1 = index 0) and rear (D2 = index 1) interlocks, with hysteresis
-  if (distancesCm[0] <= OBSTACLE_STOP_CM) {
+  if (distancesCm[0] <= cfgStopCm) {
     frontLatched = true;
-  } else if (distancesCm[0] >= OBSTACLE_RELEASE_CM) {
+  } else if (distancesCm[0] >= cfgReleaseCm) {
     frontLatched = false;
   }
-  if (distancesCm[1] <= OBSTACLE_STOP_CM) {
+  if (distancesCm[1] <= cfgStopCm) {
     rearLatched = true;
-  } else if (distancesCm[1] >= OBSTACLE_RELEASE_CM) {
+  } else if (distancesCm[1] >= cfgReleaseCm) {
     rearLatched = false;
   }
   bool frontObstacle = frontLatched;
@@ -263,7 +267,7 @@ void updateMotors() {
   int16_t outL = static_cast<int16_t>(roundf(currentLeftPWM));
   int16_t outR = static_cast<int16_t>(roundf(currentRightPWM));
 
-  bool driversActive = !(watchdogTripped && abs(outL) < MIN_STARTING_PWM && abs(outR) < MIN_STARTING_PWM);
+  bool driversActive = !(watchdogTripped && abs(outL) < cfgMinPwm && abs(outR) < cfgMinPwm);
   setDriversEnabled(driversActive);
   applySingleMotorPWM(outL, INVERT_LEFT_MOTOR,  PIN_L_RPWM, CH_L_RPWM, PIN_L_LPWM, CH_L_LPWM);
   applySingleMotorPWM(outR, INVERT_RIGHT_MOTOR, PIN_R_RPWM, CH_R_RPWM, PIN_R_LPWM, CH_R_LPWM);
@@ -329,7 +333,7 @@ void updateNextSensor() {
   }
 
   // Anti-spike filter: a close reading is re-pinged after 25 ms and must repeat within +6 cm (soft legs/clothing give weak echoes)
-  if (gotRise && (rawCm <= OBSTACLE_STOP_CM || (confirmHits[currentSensorIdx] == 1 && rawCm <= OBSTACLE_STOP_CM + OBSTACLE_CONFIRM_MARGIN_CM))) {
+  if (gotRise && (rawCm <= cfgStopCm || (confirmHits[currentSensorIdx] == 1 && rawCm <= cfgStopCm + OBSTACLE_CONFIRM_MARGIN_CM))) {
     if (confirmHits[currentSensorIdx] == 0) {
       confirmHits[currentSensorIdx] = 1;
       pendingHitCm[currentSensorIdx] = rawCm;
@@ -379,8 +383,78 @@ void updateNextSensor() {
 
 // UART protocol parser and telemetry sender
 //   Command:   <CMD,L_PWM,R_PWM>\n  or  <CMD,L_PWM,R_PWM,1>\n (bypass)
-//   Telemetry: <STAT,D1,D2,D3,D4,STATE>\n
+//   Config:    <CFG,stop_cm,release_cm,min_pwm,accel,decel,estop,wd_ms>\n
+//   Info req:  <GETINFO>\n
+//   Telemetry: <STAT,D1,D2,D3,D4,STATE>\n (unchanged format)
+void sendInfo() {
+  Serial.printf("<INFO,FW=%s,STOP=%u,REL=%u,MINPWM=%d,WD=%lu>\n",
+                FW_VERSION,
+                cfgStopCm,
+                cfgReleaseCm,
+                cfgMinPwm,
+                static_cast<unsigned long>(cfgWatchdogMs));
+}
+
+void parseCfgFrame(const char* args) {
+  char* p = nullptr;
+  long stopVal = strtol(args, &p, 10);
+  if (p == args || *p != ',') return;
+  const char* q = p + 1;
+  long relVal = strtol(q, &p, 10);
+  if (p == q || *p != ',') return;
+  q = p + 1;
+  long minPwmVal = strtol(q, &p, 10);
+  if (p == q || *p != ',') return;
+  q = p + 1;
+  float accelVal = strtof(q, &p);
+  if (p == q || *p != ',') return;
+  q = p + 1;
+  float decelVal = strtof(q, &p);
+  if (p == q || *p != ',') return;
+  q = p + 1;
+  float estopVal = strtof(q, &p);
+  if (p == q || *p != ',') return;
+  q = p + 1;
+  long wdVal = strtol(q, &p, 10);
+  if (p == q || *p != '\0') return;
+
+  // Reject any out-of-range configuration without mutating active values
+  if (stopVal < 10 || stopVal > 80) return;
+  if (relVal < stopVal + 3 || relVal > 120) return;
+  if (minPwmVal < 0 || minPwmVal > 120) return;
+  if (!isfinite(accelVal) || accelVal < 1.0f || accelVal > 60.0f) return;
+  if (!isfinite(decelVal) || decelVal < 1.0f || decelVal > 60.0f) return;
+  if (!isfinite(estopVal) || estopVal < 1.0f || estopVal > 60.0f) return;
+  if (wdVal < 200 || wdVal > 1000) return;
+
+  cfgStopCm     = static_cast<uint16_t>(stopVal);
+  cfgReleaseCm  = static_cast<uint16_t>(relVal);
+  cfgMinPwm     = static_cast<int16_t>(minPwmVal);
+  cfgAccelStep  = accelVal;
+  cfgDecelStep  = decelVal;
+  cfgEstopStep  = estopVal;
+  cfgWatchdogMs = static_cast<uint32_t>(wdVal);
+
+  Serial.printf("<CFGACK,%u,%u,%d,%.1f,%.1f,%.1f,%lu>\n",
+                cfgStopCm,
+                cfgReleaseCm,
+                cfgMinPwm,
+                cfgAccelStep,
+                cfgDecelStep,
+                cfgEstopStep,
+                static_cast<unsigned long>(cfgWatchdogMs));
+  sendInfo();
+}
+
 void parseCommandFrame(const char* frame) {
+  if (strcmp(frame, "GETINFO") == 0) {
+    sendInfo();
+    return;
+  }
+  if (strncmp(frame, "CFG,", 4) == 0) {
+    parseCfgFrame(frame + 4);
+    return;
+  }
   if (strncmp(frame, "CMD,", 4) != 0) {
     return;
   }
@@ -454,8 +528,8 @@ void sendTelemetry() {
   } else if (obstacleBlocked) {
     stateStr = "OBSTACLE";
   } else if (targetLeftPWM == 0 && targetRightPWM == 0 &&
-             abs(static_cast<int>(currentLeftPWM)) < MIN_STARTING_PWM &&
-             abs(static_cast<int>(currentRightPWM)) < MIN_STARTING_PWM) {
+             abs(static_cast<int>(currentLeftPWM)) < cfgMinPwm &&
+             abs(static_cast<int>(currentRightPWM)) < cfgMinPwm) {
     stateStr = "STOP";
   }
 
@@ -500,6 +574,7 @@ void setup() {
   setDriversEnabled(false);
   hasReceivedCmd = false;
   lastCmdTimeMs = 0;
+  sendInfo();
 }
 
 void loop() {

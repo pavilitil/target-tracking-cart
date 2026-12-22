@@ -373,6 +373,15 @@ def test_5_uart_protocol_and_sensor_bypass():
     t = bridge.get_telemetry()
     assert t["d1_front"] == 112 and t["d2_rear"] == 84 and t["d3_left"] == 160 and t["d4_right"] == 175
 
+    # ESP32 v2.0.0 <INFO> & <CFGACK> parsing
+    bridge._parse_line("<INFO,FW=2.0.0,STOP=25,REL=32,MINPWM=40,WD=400>")
+    t_info = bridge.get_telemetry()
+    assert t_info["fw_version"] == "2.0.0" and t_info["esp_cfg_stop_cm"] == 25 and t_info["esp_cfg_wd_ms"] == 400
+    bridge._cfg_ack_event.clear()
+    bridge._parse_line("<CFGACK,15,22,38,6.0,10.0,45.0,400>")
+    assert bridge._cfg_ack_event.is_set() is True
+    assert bridge.get_telemetry()["esp_cfg_stop_cm"] == 15
+
     # Toggle bypass in simulation -> TX packet gets 4th flag ",1"
     bridge.set_sensor_bypass(True)
     bridge.set_motor_pwm(90, 90)
@@ -424,13 +433,15 @@ def test_6_31_settings_persistence_and_reset():
         "corner_clear_cm": 72,
         "corner_search_enabled": False,
         "steer_kp_deg": 5.2,
-        "obstacle_stop_cm": 999,  # invalid (out of 15..80)
+        "obstacle_stop_cm": 9,  # invalid (below safety floor 10 cm)
     })
     assert clean["yolo_conf_threshold"] == 0.55
     assert clean["corner_clear_cm"] == 72
     assert clean["corner_search_enabled"] is False
     assert clean["steer_kp_deg"] == 5.2
     assert "obstacle_stop_cm" not in clean and len(errors) == 1
+    clean_min, errs_min = CartConfig.validate_settings({"obstacle_stop_cm": 10})
+    assert clean_min["obstacle_stop_cm"] == 10 and len(errs_min) == 0
 
     with tempfile.TemporaryDirectory() as td:
         spath = os.path.join(td, "settings.json")

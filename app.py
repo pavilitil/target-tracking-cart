@@ -462,6 +462,10 @@ class RobotCartSupervisor:
                     "last_tx": uart_data["last_tx"],
                     "tx_count": uart_data["tx_count"],
                     "rx_count": uart_data["rx_count"],
+                    "fw_version": uart_data["fw_version"],
+                    "esp_cfg_stop_cm": uart_data["esp_cfg_stop_cm"],
+                    "cfg_synced": uart_data["cfg_synced"],
+                    "cfg_sync_status": uart_data["cfg_sync_status"],
                 },
                 "settings": settings_snapshot,
                 "pid_gains": settings_snapshot,
@@ -918,6 +922,12 @@ def api_settings():
         supervisor.pid.update_gains(**clean)
         saved = supervisor.cfg.save_to_json()
     settings_now = supervisor.cfg.settings_dict()
+    if any(k in clean for k in ("obstacle_stop_cm", "min_effective_pwm")):
+        threading.Thread(
+            target=supervisor.uart.sync_esp32_config,
+            name="ESP32CfgSync",
+            daemon=True,
+        ).start()
     logger.info("Updated %d system setting(s) (saved=%s)", len(clean), saved)
     return jsonify(
         {
@@ -938,7 +948,11 @@ def api_settings_reset():
         saved = supervisor.cfg.reset_to_defaults(save=True)
         supervisor.pid.sync_from_config()
     settings_now = supervisor.cfg.settings_dict()
-    settings_now = supervisor.cfg.settings_dict()
+    threading.Thread(
+        target=supervisor.uart.sync_esp32_config,
+        name="ESP32CfgSync",
+        daemon=True,
+    ).start()
     logger.info("System settings reset to factory defaults (%d parameters).", len(settings_now))
     return jsonify({"ok": True, "saved": saved, "settings": settings_now, "pid_gains": settings_now})
 

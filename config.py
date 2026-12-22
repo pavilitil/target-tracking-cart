@@ -154,7 +154,7 @@ class CartConfig:
         # Group 1: AI & Ultrasonic Safety (5)
         "yolo_conf_threshold": (0.15, 0.85),
         "min_color_similarity": (0.10, 0.90),
-        "obstacle_stop_cm": (15, 80),
+        "obstacle_stop_cm": (10, 80),
         "obstacle_slow_cm": (40, 180),
         "side_nudge_cm": (15, 100),
         # Group 2: Corner Pass & Stepped LOOK Search
