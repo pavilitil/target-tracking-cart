@@ -579,15 +579,19 @@
                 </label>
                 <label class="field">
                   <span>Смуга утримання (м)</span>
-                  <input type="number" step="0.01" min="0.05" max="0.50" data-key="follow_band_m" value="0.15">
+                  <input type="number" step="0.01" min="0.05" max="0.50" data-key="follow_band_m" value="0.25">
                 </label>
                 <label class="field">
                   <span>Макс. PWM вперед</span>
                   <input type="number" step="1" min="60" max="255" data-key="speed_max_forward_pwm" value="255">
                 </label>
                 <label class="field">
-                  <span>Мін. PWM старту</span>
+                  <span>Мертва зона PWM</span>
                   <input type="number" step="1" min="15" max="90" data-key="min_effective_pwm" value="38">
+                </label>
+                <label class="field">
+                  <span>Мін. PWM руху в АВТО</span>
+                  <input type="number" step="5" min="40" max="200" data-key="drive_min_pwm" value="95">
                 </label>
                 <label class="field">
                   <span>Баланс бортів (Trim)</span>
@@ -595,7 +599,7 @@
                 </label>
               </div>
               <div class="checks-grid-2 mt-10">
-                <label class="checkbox-label"><input type="checkbox" data-key="ai_full_power_mode" checked><span>100% потужність моторів у ШІ (4WD)</span></label>
+                <label class="checkbox-label"><input type="checkbox" data-key="ai_full_power_mode"><span>Завжди 100% потужності в АВТО (ривки, довший зупин)</span></label>
                 <label class="checkbox-label"><input type="checkbox" data-key="invert_left_motor"><span>Інверсія лівого мотора</span></label>
                 <label class="checkbox-label"><input type="checkbox" data-key="invert_right_motor"><span>Інверсія правого мотора</span></label>
                 <label class="checkbox-label"><input type="checkbox" data-key="camera_hflip"><span>Дзеркало камери (H-Flip)</span></label>
@@ -610,15 +614,15 @@
             <div class="fields-grid-3">
               <label class="field">
                 <span>Швидкість Kp (1/м)</span>
-                <input type="number" step="0.05" min="0" max="10" data-key="kp_lin" value="1.20">
+                <input type="number" step="0.05" min="0" max="10" data-key="kp_lin" value="1.00">
               </label>
               <label class="field">
                 <span>Швидкість Kd (с/м)</span>
-                <input type="number" step="0.05" min="0" max="5" data-key="kd_lin" value="0.25">
+                <input type="number" step="0.05" min="0" max="5" data-key="kd_lin" value="0.35">
               </label>
               <label class="field">
                 <span>Курс Kp (PWM/°)</span>
-                <input type="number" step="0.1" min="0.5" max="30" data-key="steer_kp_deg" value="4.5">
+                <input type="number" step="0.1" min="0.5" max="30" data-key="steer_kp_deg" value="4.0">
               </label>
               <label class="field">
                 <span>Мертва зона курсу (°)</span>
@@ -634,7 +638,7 @@
               </label>
               <label class="field">
                 <span>Поріг розвороту (°)</span>
-                <input type="number" step="1" min="4" max="45" data-key="pivot_threshold_deg" value="8">
+                <input type="number" step="1" min="4" max="45" data-key="pivot_threshold_deg" value="13">
               </label>
               <label class="field">
                 <span>Мін. PWM розвороту</span>

@@ -22,7 +22,10 @@ let wasScanActive = false;
 let currentCalibK = 350.0;
 let quickTuneTimer = null;
 let quickTunePending = {};
+// New for every page load: lets the cart tell a reloaded page from a late packet of the old one
+const manualSid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 let manualSeq = 0;
+let manualPinPrompted = false;
 let manualInFlight = false;
 let manualAbortCtrl = null;
 
@@ -146,22 +149,29 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("blur", resetAllManualInputs);
 
 // API helpers (supports optional CART_ADMIN_PIN via X-Cart-Pin header)
-async function apiPost(url, payload = {}, _retried = false) {
+function apiHeaders() {
   const headers = { "Content-Type": "application/json" };
   const savedPin = sessionStorage.getItem("cart_admin_pin");
   if (savedPin) headers["X-Cart-Pin"] = savedPin;
+  return headers;
+}
+
+function askAdminPin() {
+  const entered = prompt("Введіть PIN-код адміністратора (CART_ADMIN_PIN):");
+  if (entered === null || entered.trim() === "") return false;
+  sessionStorage.setItem("cart_admin_pin", entered.trim());
+  return true;
+}
+
+async function apiPost(url, payload = {}, _retried = false, method = "POST") {
   const res = await fetch(url, {
-    method: "POST",
-    headers,
+    method,
+    headers: apiHeaders(),
     body: JSON.stringify(payload),
   });
   const data = await res.json();
   if (res.status === 403 && data && data.pin_required && !_retried) {
-    const entered = prompt("Введіть PIN-код адміністратора (CART_ADMIN_PIN):");
-    if (entered !== null && entered.trim() !== "") {
-      sessionStorage.setItem("cart_admin_pin", entered.trim());
-      return apiPost(url, payload, true);
-    }
+    if (askAdminPin()) return apiPost(url, payload, true, method);
   }
   return data;
 }
@@ -174,6 +184,8 @@ async function setMode(mode) {
     if (data.ok) {
       currentMode = data.mode;
       renderModeUI(currentMode);
+    } else if (data.error) {
+      showSettingsToast(data.error);
     }
   } catch (err) {
     console.error("Mode switch error:", err);
@@ -237,10 +249,19 @@ function postManualFrame(x, y, force = false) {
   const timer = setTimeout(() => ctrl.abort(), 300);
   fetch("/api/manual", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ x, y, max_pwm: manualMaxPwm, seq }),
+    headers: apiHeaders(),
+    body: JSON.stringify({ x, y, max_pwm: manualMaxPwm, seq, sid: manualSid }),
     signal: ctrl.signal,
   })
+    .then((res) => {
+      if (res.status === 403 && !manualPinPrompted) {
+        manualPinPrompted = true;
+        resetAllManualInputs(false);
+        askAdminPin();
+      } else if (res.ok) {
+        manualPinPrompted = false;
+      }
+    })
     .catch(() => {})
     .finally(() => {
       clearTimeout(timer);
@@ -432,6 +453,7 @@ async function startTurnCalibration() {
   try {
     const res = await apiPost("/api/calibrate_turn/start", {});
     if (res.ok && res.turn_calibration) renderTurnCalibrationUI(res.turn_calibration);
+    else if (res.error) showSettingsToast(res.error);
   } catch (err) {
     console.error("Turn cal start error:", err);
   }
@@ -481,7 +503,7 @@ function renderTurnCalibrationUI(tc) {
 async function reconnectEsp32() {
   try {
     const res = await apiPost("/api/uart/reconnect", {});
-    showSettingsToast(res.connected ? `ESP32 підключено (${res.port})` : "ESP32 не знайдено — режим симуляції");
+    showSettingsToast(res.connected ? `ESP32 підключено (${res.port})` : "ESP32 не знайдено — перевірте USB-кабель");
     fetchDiagnostics();
   } catch (err) {
     console.error("Reconnect error:", err);
@@ -493,7 +515,7 @@ async function flashEsp32() {
     alert("Переведіть візок у режим STOP перед оновленням прошивки ESP32.");
     return;
   }
-  if (!confirm("Оновити прошивку ESP32 через tools/flash_esp32.sh? Сервіс може тимчасово перезапуститися.")) return;
+  if (!confirm("Оновити прошивку ESP32 через tools/flash_esp32.sh? Компіляція на Raspberry Pi триває кілька хвилин, результат буде в журналі діагностики.")) return;
   try {
     const res = await apiPost("/api/esp32/flash", {});
     showSettingsToast(res.ok ? (res.message || "Перепрошивка запущена") : (res.error || "Помилка"));
@@ -1111,11 +1133,21 @@ function formatHeaderSubtitle(data) {
   if (reason.includes("PASS_CORNER")) return "Авто — обхід кута";
   if (reason.includes("SEARCH_PIVOT") || reason.includes("SEARCH_LOOK")) return "Авто — пошук оператора";
   if (reason.includes("PIVOT_TO_TARGET") || reason.includes("TURNING_TO_TARGET")) return "Авто — розворот на оператора";
+  if (reason.includes("OBSTACLE_SLOWDOWN")) return "Авто — сповільнення перед перешкодою";
   if (reason.includes("OBSTACLE")) return "Авто — перешкода (стоп)";
-  if (reason.includes("TARGET_DIST_OK")) return "Авто — утримання дистанції 1.0–1.5 м";
+  if (reason.includes("PIVOT_SETTLE")) return "Авто — перевірка напрямку";
+  if (reason.includes("PIVOT_STALLED")) return "Авто — колеса не повертають візок (навантаження або акумулятор)";
+  if (reason.includes("DISTANCE_UNKNOWN")) return "Авто — відстань невідома, без руху вперед";
+  if (reason.includes("CAMERA_FAULT")) return "Авто — камера недоступна, рух заблоковано";
+  if (reason.includes("CONTROL_LOOP_ERROR")) return "Помилка керування — зупинено, дивіться журнал";
+  if (reason.includes("TARGET_DIST_OK") || reason.includes("HOLDING_DISTANCE")) return "Авто — утримання дистанції";
+  if (reason.includes("TOO_CLOSE_BACKING_OFF")) return "Авто — оператор близько, від'їжджаю";
+  if (reason.includes("TOO_CLOSE")) return "Авто — оператор близько, стою";
+  if (reason.includes("POSTURE_HOLD")) return "Авто — оператор присів, стою";
+  if (reason.includes("OCCLUSION_HOLD")) return "Авто — ціль перекрита, чекаю";
   if (reason.includes("FOLLOWING")) return "Авто — супровід оператора";
   if (reason.includes("TTC")) return "Авто — екстрене гальмування (TTC)";
-  return "Ціль втрачено — зупинка";
+  return reason === "TARGET_LOST" || reason === "" ? "Ціль втрачено — зупинка" : `Авто — ${reason}`;
 }
 
 async function pollTelemetry() {
@@ -1308,7 +1340,7 @@ async function pollTelemetry() {
     document.getElementById("t-uart-pkt").textContent = s.last_tx || "<CMD,0,0>";
     document.getElementById("t-uart-cnt").textContent = `${s.tx_count || 0} / ${s.rx_count || 0}`;
 
-    // Hydrate 31 settings once on first load
+    // Hydrate the settings form once on first load
     if (!settingsHydrated && d.settings) {
       populateSettingsForm(d.settings);
       settingsHydrated = true;

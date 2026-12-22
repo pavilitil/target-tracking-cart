@@ -1,5 +1,5 @@
 /* Service Worker for Target Tracking Assistant Cart (offline UI shell cache) */
-const CACHE_NAME = "cart-ui-v2";
+const CACHE_NAME = "cart-ui-v3";
 const STATIC_ASSETS = [
   "/",
   "/manifest.json",
