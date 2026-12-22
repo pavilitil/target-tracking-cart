@@ -77,6 +77,7 @@ function switchTab(tabName) {
   if (tabName === "system") {
     fetchOperators();
     fetchDiagnostics();
+    fetchNetworkInfo();
   }
 }
 
@@ -895,6 +896,36 @@ async function clearDiagLog() {
   fetchDiagnostics();
 }
 
+async function fetchNetworkInfo() {
+  try {
+    const res = await fetch("/api/network");
+    const data = await res.json();
+    if (!data.ok) return;
+    const modeEl = document.getElementById("net-mode-label");
+    const urlEl = document.getElementById("net-primary-url");
+    const altEl = document.getElementById("net-alt-urls");
+    const canvas = document.getElementById("network-qr-canvas");
+    const modeLabel =
+      data.mode === "ap"
+        ? "Точка доступу (CART-AP · 192.168.4.1)"
+        : data.mode === "wifi"
+        ? `Домашній Wi-Fi (${data.active_connection || "wlan0"})`
+        : "Локальна мережа";
+    if (modeEl) modeEl.textContent = `Режим: ${modeLabel}`;
+    const qrTarget = data.primary_url || window.location.origin + "/";
+    if (urlEl) urlEl.textContent = qrTarget;
+    if (altEl) altEl.textContent = `mDNS: ${data.mdns_url || "http://cart.local/"} · AP: ${data.ap_url || "http://192.168.4.1/"}`;
+    if (canvas && typeof window.renderQrCanvas === "function") {
+      window.renderQrCanvas(canvas, qrTarget, 4);
+    }
+  } catch (_) {}
+}
+
+function setOfflineBanner(offline) {
+  const el = document.getElementById("offline-banner");
+  if (el) el.classList.toggle("hidden", !offline);
+}
+
 // Telemetry polling
 function setBiBar(fillId, pwm) {
   const fill = document.getElementById(fillId);
@@ -961,6 +992,7 @@ async function pollTelemetry() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
     telemetryFailCount = 0;
+    setOfflineBanner(false);
 
     currentMode = d.mode || "STOP";
     renderModeUI(currentMode);
@@ -1158,6 +1190,7 @@ async function pollTelemetry() {
     telemetryFailCount += 1;
     if (telemetryFailCount >= 3) {
       resetAllManualInputs(false);
+      setOfflineBanner(true);
       const espBadge = document.getElementById("badge-esp");
       const hDot = document.getElementById("header-dot");
       const sub = document.getElementById("header-subtitle");
@@ -1193,6 +1226,13 @@ window.addEventListener("DOMContentLoaded", () => {
   pollTelemetry();
   fetchOperators();
   fetchDiagnostics();
+  fetchNetworkInfo();
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+  window.addEventListener("offline", () => setOfflineBanner(true));
+  window.addEventListener("online", () => pollTelemetry());
 
   setInterval(pollTelemetry, 300);
   setInterval(() => {

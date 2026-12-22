@@ -1201,3 +1201,38 @@ button { font-family: inherit; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+.offline-banner {
+  background: var(--red);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 13px;
+  text-align: center;
+  padding: 8px 16px;
+}
+
+.network-qr-box {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: var(--radius-inner);
+  background: var(--inset);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.network-qr-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 180px;
+}
+
+#network-qr-canvas {
+  border-radius: 6px;
+  background: #ffffff;
+  image-rendering: pixelated;
+}

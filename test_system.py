@@ -595,11 +595,19 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         for marker in ("Пульт", "Датчики", "Система", "Огляд перешкод", "Скановані люди", "Тестовий режим", "Швидкі налаштування руху"):
             assert marker in html, f"Missing UI section: {marker}"
 
-        # 2. PWA Manifest
+        # 2. PWA Manifest, Service Worker & Network info
         res = client.get("/manifest.json")
         assert res.status_code == 200
         m = res.get_json()
         assert m["display"] == "standalone" and "Візок" in m["name"]
+
+        res_sw = client.get("/sw.js")
+        assert res_sw.status_code == 200 and "cart-ui" in res_sw.get_data(as_text=True)
+
+        res_net = client.get("/api/network")
+        assert res_net.status_code == 200
+        net = res_net.get_json()
+        assert net["ok"] is True and "primary_url" in net and "mdns_url" in net
 
         # 3. Telemetry & 5-stage diagnostics
         res = client.get("/api/telemetry")

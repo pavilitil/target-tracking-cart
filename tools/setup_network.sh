@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Configure offline Wi-Fi AP fallback (CART-AP @ 192.168.4.1), mDNS hostname `cart`,
+# and persistent port 80 -> 5000 redirect via nftables.
+#
+# Run as root on the Raspberry Pi:
+#   sudo ./tools/setup_network.sh
+# Optional env vars (NEVER commit passwords to git!):
+#   CART_AP_PASSWORD="..."  (min 8 chars; prompted interactively if unset)
+#   HOME_WIFI_CON="..."     (auto-detected from active wlan0 connection if unset)
+#   AP_SSID="CART-AP"
+
+if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+  echo "Run with sudo: sudo $0" >&2
+  exit 1
+fi
+
+AP_SSID="${AP_SSID:-CART-AP}"
+AP_CON="cartap"
+AP_IP="192.168.4.1/24"
+
+AP_PASS="${CART_AP_PASSWORD:-}"
+if [[ -z "$AP_PASS" ]]; then
+  read -rsp "Введіть WPA2-пароль для точки доступу ${AP_SSID} (мін. 8 символів): " AP_PASS
+  echo ""
+fi
+if [[ "${#AP_PASS}" -lt 8 ]]; then
+  echo "ERROR: Пароль Wi-Fi має містити щонайменше 8 символів." >&2
+  exit 1
+fi
+
+HOME_CON="${HOME_WIFI_CON:-}"
+if [[ -z "$HOME_CON" ]]; then
+  HOME_CON="$(nmcli -t -f NAME,TYPE,DEVICE con show --active | awk -F: '$2=="802-11-wireless" && $3=="wlan0" {print $1; exit}')"
+fi
+
+if [[ -n "$HOME_CON" && "$HOME_CON" != "$AP_CON" ]]; then
+  echo "Setting home Wi-Fi profile '$HOME_CON' autoconnect-priority to 100..."
+  nmcli con modify "$HOME_CON" connection.autoconnect yes connection.autoconnect-priority 100
+else
+  echo "WARNING: Active home Wi-Fi profile on wlan0 not detected; skipping priority 100."
+fi
+
+if nmcli -t -f NAME con show | grep -Fxq "$AP_CON"; then
+  echo "Removing previous '$AP_CON' profile..."
+  nmcli con delete "$AP_CON"
+fi
+
+echo "Creating AP profile '$AP_CON' (SSID=${AP_SSID}, ${AP_IP}, priority 10) — NOT activating now..."
+nmcli con add \
+  type wifi \
+  ifname wlan0 \
+  con-name "$AP_CON" \
+  autoconnect yes \
+  ssid "$AP_SSID" -- \
+  802-11-wireless.mode ap \
+  802-11-wireless.band bg \
+  802-11-wireless.channel 6 \
+  wifi-sec.key-mgmt wpa-psk \
+  wifi-sec.psk "$AP_PASS" \
+  ipv4.method shared \
+  ipv4.addresses "$AP_IP" \
+  connection.autoconnect-priority 10
+
+echo "Setting hostname to 'cart' and enabling avahi-daemon (cart.local)..."
+hostnamectl set-hostname cart
+if grep -qE '^127\.0\.1\.1\s' /etc/hosts; then
+  sed -i -E 's/^127\.0\.1\.1\s.*/127.0.1.1\tcart/' /etc/hosts
+else
+  printf '127.0.1.1\tcart\n' >> /etc/hosts
+fi
+systemctl enable --now avahi-daemon
+
+echo "Configuring persistent port 80 -> 5000 redirect in /etc/nftables.conf..."
+NFT_TMP="$(mktemp)"
+cat > "$NFT_TMP" <<'NFT'
+#!/usr/sbin/nft -f
+flush ruleset
+
+table ip cart_nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        tcp dport 80 redirect to :5000
+    }
+    chain output {
+        type nat hook output priority -100; policy accept;
+        ip daddr 127.0.0.1 tcp dport 80 redirect to :5000
+    }
+}
+NFT
+nft -c -f "$NFT_TMP"
+install -m 0644 "$NFT_TMP" /etc/nftables.conf
+rm -f "$NFT_TMP"
+nft -f /etc/nftables.conf
+systemctl enable nftables
+
+echo ""
+echo "=== DONE ==="
+echo "AP profile '$AP_CON' created (SSID: ${AP_SSID}, IP: 192.168.4.1, priority 10) — NOT activated so SSH stays up."
+echo "Web UI URLs: http://192.168.4.1 (in AP mode) or http://cart.local (mDNS)."
+if [[ -n "$HOME_CON" ]]; then
+  echo "To switch back to home Wi-Fi after testing AP: sudo nmcli con up \"$HOME_CON\""
+fi

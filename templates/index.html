@@ -43,6 +43,10 @@
     </div>
   </header>
 
+  <div class="offline-banner hidden" id="offline-banner" role="alert">
+    Немає зв'язку з візком — перевірте Wi-Fi (CART-AP / 192.168.4.1) або живлення Raspberry Pi
+  </div>
+
   <main class="app-main">
     <!-- Пульт -->
     <section class="tab-view active" id="tab-control">
@@ -660,11 +664,22 @@
 
           <div class="diag-stages" id="diag-stages"></div>
           <pre class="diag-console" id="diag-console"></pre>
+
+          <div class="network-qr-box" id="network-qr-box">
+            <div class="network-qr-info">
+              <div class="bypass-title">Мережа та QR-код</div>
+              <div class="bypass-sub" id="net-mode-label">Режим: визначення...</div>
+              <div class="mono-small" id="net-primary-url">http://192.168.4.1/</div>
+              <div class="muted-small" id="net-alt-urls">mDNS: http://cart.local/</div>
+            </div>
+            <canvas id="network-qr-canvas" width="145" height="145" aria-label="QR-код адреси візка"></canvas>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
+  <script src="/static/qrcode.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -803,6 +804,65 @@ supervisor = RobotCartSupervisor()
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+@app.route("/sw.js")
+def pwa_service_worker():
+    sw_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "sw.js")
+    with open(sw_path, "r", encoding="utf-8") as fh:
+        content = fh.read()
+    resp = Response(content, mimetype="application/javascript")
+    resp.headers["Service-Worker-Allowed"] = "/"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@app.route("/api/network", methods=["GET"])
+def api_network():
+    hostname = socket.gethostname() or "cart"
+    ips: List[str] = []
+    try:
+        out = subprocess.check_output(["hostname", "-I"], text=True, timeout=2.0).strip()
+        ips = [tok for tok in out.split() if tok and ":" not in tok]
+    except Exception:
+        pass
+
+    active_con = ""
+    mode = "other"
+    try:
+        nm = subprocess.check_output(
+            ["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "con", "show", "--active"],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        for line in nm.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[1] == "802-11-wireless":
+                active_con = parts[0]
+                if active_con == "cartap" or "192.168.4.1" in ips:
+                    mode = "ap"
+                else:
+                    mode = "wifi"
+                break
+    except Exception:
+        if "192.168.4.1" in ips:
+            mode = "ap"
+
+    primary_ip = "192.168.4.1" if mode == "ap" else (ips[0] if ips else "192.168.4.1")
+    port = int(supervisor.cfg.flask_port)
+    primary_url = f"http://{primary_ip}/" if mode == "ap" else f"http://{primary_ip}:{port}/"
+    return jsonify(
+        {
+            "ok": True,
+            "hostname": hostname,
+            "mdns_url": f"http://{hostname}.local/",
+            "ap_url": "http://192.168.4.1/",
+            "ips": ips,
+            "active_connection": active_con,
+            "mode": mode,
+            "primary_url": primary_url,
+        }
+    )
 
 
 @app.route("/manifest.json")
