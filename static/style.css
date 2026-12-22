@@ -190,9 +190,11 @@ button { font-family: inherit; }
   border: none;
   background: var(--red);
   color: #fff;
-  font-weight: 600;
-  font-size: 13px;
-  padding: 8px 20px;
+  font-weight: 700;
+  font-size: 14px;
+  min-height: 56px;
+  min-width: 84px;
+  padding: 10px 20px;
   border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background-color var(--fast) var(--ease), transform var(--fast) var(--ease);
@@ -1170,7 +1172,7 @@ button { font-family: inherit; }
   .top-actions { gap: 4px; }
   .pill-badge { padding: 4px 8px; font-size: 11px; }
   .icon-btn { width: 32px; height: 32px; }
-  .estop-btn { padding: 8px 12px; font-size: 12px; }
+  .estop-btn { min-height: 56px; min-width: 72px; padding: 10px 14px; font-size: 13px; }
 
   .sensor-strip { gap: 8px; }
   .strip-cell { padding: 8px; flex-direction: column; align-items: flex-start; gap: 2px; }

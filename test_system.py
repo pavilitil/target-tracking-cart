@@ -630,14 +630,19 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.post("/api/settings/reset")
         assert res.status_code == 200 and res.get_json()["settings"]["corner_clear_cm"] == 65
 
-        # 5. Sensor bypass & UART reconnect
+        # 5. Sensor bypass (with 60s countdown) & UART reconnect
         res = client.post("/api/sensor_bypass", json={"bypass": True})
-        assert res.status_code == 200 and res.get_json()["sensor_bypass"] is True
+        byp_json = res.get_json()
+        assert res.status_code == 200 and byp_json["sensor_bypass"] is True and byp_json["sensor_bypass_remaining_s"] > 50
         res = client.post("/api/sensor_bypass", json={"bypass": False})
         assert res.status_code == 200 and res.get_json()["sensor_bypass"] is False
 
         res = client.post("/api/uart/reconnect")
         assert res.status_code == 200 and res.get_json()["ok"] is True
+
+        # 5b. Eco video mode toggle
+        assert client.post("/api/video_mode", json={"eco": True}).get_json()["video_eco"] is True
+        assert client.post("/api/video_mode", json={"eco": False}).get_json()["video_eco"] is False
 
         # 6. Operators API (list, whitelist, scan cancel)
         res = client.get("/api/operators")
@@ -647,18 +652,31 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.post("/api/operators/whitelist", json={"whitelist_only": False})
         assert res.status_code == 200 and res.get_json()["whitelist_only"] is False
 
-        # 7. Mode switching, Turn Calibration & Poweroff STOP guard
+        # 7. Mode switching, manual seq drop, Turn Calibration & Poweroff STOP guard
         assert client.post("/api/mode", json={"mode": "MANUAL"}).get_json()["mode"] == "MANUAL"
         assert client.post("/api/system/poweroff").status_code == 409
-        assert client.post("/api/manual", json={"x": 0.2, "y": 0.5, "max_pwm": 150}).status_code == 200
+        r_seq1 = client.post("/api/manual", json={"x": 0.2, "y": 0.5, "max_pwm": 150, "seq": 10})
+        assert r_seq1.status_code == 200 and r_seq1.get_json()["dropped"] is False
+        r_stale = client.post("/api/manual", json={"x": 0.0, "y": 0.0, "max_pwm": 150, "seq": 5})
+        assert r_stale.status_code == 200 and r_stale.get_json()["dropped"] is True
         assert client.post("/api/calibrate_turn/start").get_json()["turn_calibration"]["active"] is True
         assert client.post("/api/calibrate_turn/cancel").get_json()["turn_calibration"]["active"] is False
         assert client.post("/api/mode", json={"mode": "STOP"}).get_json()["mode"] == "STOP"
 
-        # 8. Validation & CSRF protection checks
+        # 8. Validation, optional CART_ADMIN_PIN & CSRF protection checks
         assert client.post("/api/operators/scan", json={"name": "Test", "duration_s": "bad"}).status_code == 400
         assert client.post("/api/operators/scan", json={"name": "Test", "duration_s": float("nan")}).status_code == 400
         assert client.post("/api/mode", json={"mode": "MANUAL"}, headers={"Origin": "http://evil.example"}).status_code == 403
+        orig_pin = os.environ.get("CART_ADMIN_PIN")
+        try:
+            os.environ["CART_ADMIN_PIN"] = "4321"
+            assert client.post("/api/sensor_bypass", json={"bypass": True}).status_code == 403
+            assert client.post("/api/sensor_bypass", json={"bypass": False}, headers={"X-Cart-Pin": "4321"}).status_code == 200
+        finally:
+            if orig_pin is None:
+                os.environ.pop("CART_ADMIN_PIN", None)
+            else:
+                os.environ["CART_ADMIN_PIN"] = orig_pin
 
         # 9. Clear logs
         assert client.post("/api/logs/clear").get_json()["ok"] is True

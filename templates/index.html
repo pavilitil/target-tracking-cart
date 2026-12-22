@@ -34,6 +34,7 @@
           <rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/>
         </svg>
       </button>
+      <button type="button" class="icon-btn" id="btn-video-eco" onclick="toggleVideoEco()" title="Економний відеопотік (480×360, 10 FPS)">ECO</button>
       <button type="button" class="icon-btn" id="btn-audio-toggle" onclick="toggleAudioAlarm()" title="Звукові сповіщення">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
           <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/>
@@ -380,7 +381,7 @@
           <div class="bypass-box" id="bypass-box">
             <div>
               <div class="bypass-title">Тестовий режим (без датчиків)</div>
-              <div class="bypass-sub">Ультразвук ігнорується — тільки для стенду</div>
+              <div class="bypass-sub" id="bypass-sub-text">Ультразвук ігнорується (автовимкнення через 60 с) — тільки для стенду</div>
             </div>
             <button type="button" class="btn-outline-sm" id="btn-sensor-bypass" onclick="toggleSensorBypass()">Увімкнути</button>
           </div>

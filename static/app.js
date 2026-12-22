@@ -5,10 +5,13 @@ let currentMode = "STOP";
 let manualStyle = "joystick";
 let manualMaxPwm = 178;
 let videoPaused = false;
+let videoEco = false;
+let videoReconnectTimer = null;
 let audioEnabled = false;
 let audioCtx = null;
 let targetLocked = false;
 let sensorBypass = false;
+let sensorBypassRemS = 0;
 let settingsHydrated = false;
 let lastAlertState = "";
 let lastOperatorListSig = "";
@@ -19,6 +22,9 @@ let wasScanActive = false;
 let currentCalibK = 350.0;
 let quickTuneTimer = null;
 let quickTunePending = {};
+let manualSeq = 0;
+let manualInFlight = false;
+let manualAbortCtrl = null;
 
 // Keyboard & Manual vector state
 const pressedKeys = new Set();
@@ -86,6 +92,32 @@ function toggleVideoStream() {
   applyVideoStreamState();
 }
 
+async function toggleVideoEco() {
+  try {
+    const res = await apiPost("/api/video_mode", { eco: !videoEco });
+    if (res.ok) {
+      videoEco = Boolean(res.video_eco);
+      const btn = document.getElementById("btn-video-eco");
+      if (btn) btn.classList.toggle("active", videoEco);
+      showSettingsToast(videoEco ? "Економний відеопотік: 480×360, 10 FPS" : "Стандартний відеопотік: 640×480");
+    }
+  } catch (_) {}
+}
+
+function initVideoAutoReconnect() {
+  const img = document.getElementById("video-stream");
+  if (!img) return;
+  img.addEventListener("error", () => {
+    if (videoPaused || document.hidden) return;
+    if (videoReconnectTimer) clearTimeout(videoReconnectTimer);
+    videoReconnectTimer = setTimeout(() => {
+      if (!videoPaused && !document.hidden) {
+        img.setAttribute("src", "/video_feed?t=" + Date.now());
+      }
+    }, 1000);
+  });
+}
+
 function applyVideoStreamState() {
   const img = document.getElementById("video-stream");
   const mask = document.getElementById("video-paused-mask");
@@ -113,14 +145,25 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("blur", resetAllManualInputs);
 
-// API helpers
-async function apiPost(url, payload = {}) {
+// API helpers (supports optional CART_ADMIN_PIN via X-Cart-Pin header)
+async function apiPost(url, payload = {}, _retried = false) {
+  const headers = { "Content-Type": "application/json" };
+  const savedPin = sessionStorage.getItem("cart_admin_pin");
+  if (savedPin) headers["X-Cart-Pin"] = savedPin;
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(payload),
   });
-  return res.json();
+  const data = await res.json();
+  if (res.status === 403 && data && data.pin_required && !_retried) {
+    const entered = prompt("Введіть PIN-код адміністратора (CART_ADMIN_PIN):");
+    if (entered !== null && entered.trim() !== "") {
+      sessionStorage.setItem("cart_admin_pin", entered.trim());
+      return apiPost(url, payload, true);
+    }
+  }
+  return data;
 }
 
 async function setMode(mode) {
@@ -179,18 +222,47 @@ function computeManualVector() {
   return { x, y };
 }
 
+function postManualFrame(x, y, force = false) {
+  if (manualInFlight) {
+    if (!force) return;
+    if (manualAbortCtrl) {
+      try { manualAbortCtrl.abort(); } catch (_) {}
+    }
+  }
+  manualSeq += 1;
+  const seq = manualSeq;
+  manualInFlight = true;
+  const ctrl = new AbortController();
+  manualAbortCtrl = ctrl;
+  const timer = setTimeout(() => ctrl.abort(), 300);
+  fetch("/api/manual", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ x, y, max_pwm: manualMaxPwm, seq }),
+    signal: ctrl.signal,
+  })
+    .catch(() => {})
+    .finally(() => {
+      clearTimeout(timer);
+      if (manualAbortCtrl === ctrl) {
+        manualInFlight = false;
+        manualAbortCtrl = null;
+      }
+    });
+}
+
 function sendManualTick() {
   if (currentMode !== "MANUAL") return;
   const vec = computeManualVector();
   if (vec.x === 0 && vec.y === 0 && !joyVector.active && !dpadVector.active && pressedKeys.size === 0) {
     return;
   }
-  apiPost("/api/manual", { x: vec.x, y: vec.y, max_pwm: manualMaxPwm }).catch(() => {});
+  postManualFrame(vec.x, vec.y, false);
 }
 
 function sendManualStop() {
   if (currentMode === "MANUAL") {
-    apiPost("/api/manual", { x: 0, y: 0, max_pwm: manualMaxPwm }).catch(() => {});
+    postManualFrame(0, 0, true);
   }
 }
 
@@ -447,12 +519,20 @@ async function poweroffRpi() {
 }
 
 async function toggleSensorBypass() {
+  if (!sensorBypass) {
+    if (!confirm("УВІМКНУТИ тестовий режим без ультразвукових датчиків? Ультразвуковий стоп буде вимкнено на 60 с. Використовувати ЛИШЕ на стенді!")) {
+      return;
+    }
+  }
   try {
     const res = await apiPost("/api/sensor_bypass", { bypass: !sensorBypass });
     if (res.ok) {
       sensorBypass = Boolean(res.sensor_bypass);
+      sensorBypassRemS = Number(res.sensor_bypass_remaining_s || 0);
       renderSensorBypassUI();
-      showSettingsToast(sensorBypass ? "Тестовий режим увімкнено — датчики ігноруються" : "Тестовий режим вимкнено — датчики знову зупиняють візок");
+      showSettingsToast(sensorBypass ? "Тестовий режим увімкнено на 60 с — датчики ігноруються" : "Тестовий режим вимкнено — датчики знову зупиняють візок");
+    } else if (res.error) {
+      showSettingsToast(res.error);
     }
   } catch (err) {
     console.error("Bypass toggle error:", err);
@@ -462,10 +542,16 @@ async function toggleSensorBypass() {
 function renderSensorBypassUI() {
   const box = document.getElementById("bypass-box");
   const btn = document.getElementById("btn-sensor-bypass");
+  const sub = document.getElementById("bypass-sub-text");
   if (box) box.classList.toggle("active", sensorBypass);
   if (btn) {
     btn.textContent = sensorBypass ? "Вимкнути" : "Увімкнути";
     btn.classList.toggle("danger", sensorBypass);
+  }
+  if (sub) {
+    sub.textContent = sensorBypass
+      ? `УВАГА: ультразвук ігнорується (автовимкнення через ${Math.ceil(sensorBypassRemS)} с)`
+      : "Ультразвук ігнорується (автовимкнення через 60 с) — тільки для стенду";
   }
 }
 
@@ -1013,7 +1099,12 @@ async function pollTelemetry() {
     renderModeUI(currentMode);
 
     sensorBypass = Boolean(d.sensor_bypass);
+    sensorBypassRemS = Number(d.sensor_bypass_remaining_s || 0);
     renderSensorBypassUI();
+
+    videoEco = Boolean(d.video_eco);
+    const ecoBtn = document.getElementById("btn-video-eco");
+    if (ecoBtn) ecoBtn.classList.toggle("active", videoEco);
 
     const s = d.sensors || {};
     const v = d.vision || {};
@@ -1236,6 +1327,7 @@ window.addEventListener("DOMContentLoaded", () => {
   initDpad();
   initKeyboard();
   initQuickTuneSliders();
+  initVideoAutoReconnect();
   renderModeUI(currentMode);
 
   pollTelemetry();

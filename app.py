@@ -119,12 +119,15 @@ class RobotCartSupervisor:
         self._manual_left_pwm: int = 0
         self._manual_right_pwm: int = 0
         self._manual_last_cmd_time: float = 0.0
+        self._manual_last_seq: int = -1
         self._manual_max_pwm: int = 178
         self._manual_front_blocked: bool = False
         self._manual_front_block_until: float = 0.0
         self._manual_rear_blocked: bool = False
         self._manual_rear_block_until: float = 0.0
         self._prev_manual_blocked: bool = False
+        self._bypass_deadline: float = 0.0
+        self._video_eco: bool = False
 
         # Interactive turn-threshold calibration (ramps in-place pivot PWM 80 -> 255)
         self._turn_cal_active: bool = False
@@ -225,6 +228,7 @@ class RobotCartSupervisor:
             self.mode = normalized
             self._manual_left_pwm = 0
             self._manual_right_pwm = 0
+            self._manual_last_seq = -1
             self._manual_front_blocked = False
             self._manual_front_block_until = 0.0
             self._manual_rear_blocked = False
@@ -297,22 +301,48 @@ class RobotCartSupervisor:
 
     def set_sensor_bypass(self, enabled: bool) -> bool:
         active = self.uart.set_sensor_bypass(enabled)
-        if active:
-            with self._lock:
+        with self._lock:
+            if active:
+                self._bypass_deadline = time.monotonic() + 60.0
                 self._manual_front_blocked = False
                 self._manual_front_block_until = 0.0
                 self._manual_rear_blocked = False
                 self._manual_rear_block_until = 0.0
                 self._prev_manual_blocked = False
+            else:
+                self._bypass_deadline = 0.0
         return active
 
+    def get_bypass_remaining_s(self) -> float:
+        if not self.uart.is_sensor_bypass():
+            return 0.0
+        with self._lock:
+            if self._bypass_deadline <= 0.0:
+                return 0.0
+            return max(0.0, round(self._bypass_deadline - time.monotonic(), 1))
+
+    def set_video_eco(self, eco: bool) -> bool:
+        with self._lock:
+            self._video_eco = bool(eco)
+            self._encoded_seq = -1
+            return self._video_eco
+
     def set_manual_vector(
-        self, joy_x: float, joy_y: float, max_pwm: Optional[int] = None
-    ) -> None:
+        self,
+        joy_x: float,
+        joy_y: float,
+        max_pwm: Optional[int] = None,
+        seq: Optional[int] = None,
+    ) -> bool:
         joy_x = max(-1.0, min(1.0, float(joy_x)))
         joy_y = max(-1.0, min(1.0, float(joy_y)))
 
         with self._lock:
+            if seq is not None:
+                seq_int = int(seq)
+                if seq_int <= self._manual_last_seq:
+                    return False
+                self._manual_last_seq = seq_int
             if max_pwm is not None:
                 self._manual_max_pwm = max(60, min(255, int(max_pwm)))
             limit = self._manual_max_pwm
@@ -337,6 +367,7 @@ class RobotCartSupervisor:
             self._manual_left_pwm = l_pwm
             self._manual_right_pwm = r_pwm
             self._manual_last_cmd_time = time.monotonic()
+            return True
 
     def get_jpeg_frame(self, last_seq: Optional[int] = None) -> Optional[bytes]:
         with self._frame_cond:
@@ -361,6 +392,7 @@ class RobotCartSupervisor:
             cam_src = self.camera.source_type
             reason = self.pid.status_reason
             seq = self._frame_seq
+            video_eco = self._video_eco
 
         with self._encode_lock:
             with self._lock:
@@ -378,8 +410,13 @@ class RobotCartSupervisor:
                 status_reason=reason,
                 cfg=self.cfg,
             )
+            if video_eco:
+                annotated = cv2.resize(annotated, (480, 360), interpolation=cv2.INTER_AREA)
+                jpeg_q = 55
+            else:
+                jpeg_q = self.cfg.mjpeg_quality
             ok, enc = cv2.imencode(
-                ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), self.cfg.mjpeg_quality]
+                ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_q]
             )
             if not ok:
                 return self._latest_jpeg
@@ -407,11 +444,19 @@ class RobotCartSupervisor:
         with self._lock:
             settings_snapshot = self.cfg.settings_dict()
             det = self._latest_det
+            byp_active = bool(uart_data["sensor_bypass"])
+            byp_rem = (
+                max(0.0, round(self._bypass_deadline - time.monotonic(), 1))
+                if (byp_active and self._bypass_deadline > 0.0)
+                else 0.0
+            )
             return {
                 "mode": self.mode,
                 "fps": round(self._fps, 1),
                 "camera_source": self.camera.source_type,
-                "sensor_bypass": bool(uart_data["sensor_bypass"]),
+                "sensor_bypass": byp_active,
+                "sensor_bypass_remaining_s": byp_rem,
+                "video_eco": self._video_eco,
                 "thermal": {
                     "cpu_temp_c": cpu_temp_c,
                     "state": thermal_state,
@@ -571,6 +616,13 @@ class RobotCartSupervisor:
             sensors_cm = self.uart.get_sensors_tuple()
             d1_front, d2_rear, _, _ = sensors_cm
             bypass = self.uart.is_sensor_bypass()
+            if bypass:
+                with self._lock:
+                    deadline = self._bypass_deadline
+                if deadline > 0.0 and loop_start >= deadline:
+                    logger.warning("Bench sensor_bypass auto-reset after 60 s timeout.")
+                    self.set_sensor_bypass(False)
+                    bypass = False
 
             frame, demo_bbox = self.camera.read_frame()
             det = self.tracker.detect(
@@ -889,7 +941,19 @@ def pwa_manifest():
     )
 
 
-def _mjpeg_generator():
+def _check_admin_pin(data: Optional[Dict[str, Any]] = None):
+    expected = os.environ.get("CART_ADMIN_PIN", "").strip()
+    if not expected:
+        return None
+    supplied = (request.headers.get("X-Cart-Pin") or "").strip()
+    if not supplied and isinstance(data, dict) and data.get("pin") is not None:
+        supplied = str(data.get("pin")).strip()
+    if supplied != expected:
+        return jsonify({"ok": False, "pin_required": True, "error": "Потрібен правильний PIN-код"}), 403
+    return None
+
+
+def _mjpeg_generator(release_cb):
     last_seq = -1
     last_send = 0.0
     try:
@@ -897,11 +961,12 @@ def _mjpeg_generator():
             jpeg = supervisor.get_jpeg_frame(last_seq=last_seq)
             with supervisor._lock:
                 last_seq = supervisor._frame_seq
+                min_interval = 0.100 if supervisor._video_eco else 0.050
             if jpeg is not None:
                 now = time.monotonic()
                 elapsed = now - last_send
-                if elapsed < 0.050:
-                    time.sleep(0.050 - elapsed)
+                if elapsed < min_interval:
+                    time.sleep(min_interval - elapsed)
                 last_send = time.monotonic()
                 yield (
                     b"--frame\r\n"
@@ -910,9 +975,7 @@ def _mjpeg_generator():
             else:
                 time.sleep(0.02)
     finally:
-        with supervisor._lock:
-            supervisor._stream_clients = max(0, supervisor._stream_clients - 1)
-            supervisor.tracker.set_stream_active(supervisor._stream_clients > 0)
+        release_cb()
 
 
 @app.route("/video_feed")
@@ -922,11 +985,31 @@ def video_feed():
             return Response("Too many active MJPEG stream clients (max 4)", status=503)
         supervisor._stream_clients += 1
         supervisor.tracker.set_stream_active(True)
+
+    released = False
+
+    def _release_stream_client() -> None:
+        nonlocal released
+        with supervisor._lock:
+            if released:
+                return
+            released = True
+            supervisor._stream_clients = max(0, supervisor._stream_clients - 1)
+            supervisor.tracker.set_stream_active(supervisor._stream_clients > 0)
+
     resp = Response(
-        _mjpeg_generator(),
+        _mjpeg_generator(_release_stream_client),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
+    resp.call_on_close(_release_stream_client)
     return resp
+
+
+@app.route("/api/video_mode", methods=["POST"])
+def api_video_mode():
+    data = request.get_json(silent=True) or {}
+    eco = supervisor.set_video_eco(bool(data.get("eco", False)))
+    return jsonify({"ok": True, "video_eco": eco})
 
 
 @app.route("/api/telemetry", methods=["GET"])
@@ -970,16 +1053,21 @@ def api_manual():
             max_pwm = int(round(max_pwm_f))
         else:
             max_pwm = None
+        raw_seq = data.get("seq")
+        seq = int(raw_seq) if raw_seq is not None else None
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "Invalid numeric manual vector"}), 400
-    supervisor.set_manual_vector(joy_x, joy_y, max_pwm)
-    return jsonify({"ok": True})
+    applied = supervisor.set_manual_vector(joy_x, joy_y, max_pwm, seq=seq)
+    return jsonify({"ok": True, "dropped": not applied})
 
 
 @app.route("/api/settings", methods=["POST"])
 @app.route("/api/pid", methods=["POST"])
 def api_settings():
     data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     clean, errors = CartConfig.validate_settings(data)
     if errors and not clean:
         return jsonify({"ok": False, "errors": errors}), 400
@@ -1009,6 +1097,10 @@ def api_settings():
 
 @app.route("/api/settings/reset", methods=["POST"])
 def api_settings_reset():
+    data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     with supervisor._lock:
         saved = supervisor.cfg.reset_to_defaults(save=True)
         supervisor.pid.sync_from_config()
@@ -1025,9 +1117,18 @@ def api_settings_reset():
 @app.route("/api/sensor_bypass", methods=["POST"])
 def api_sensor_bypass():
     data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     want_bypass = bool(data.get("bypass", False))
     active = supervisor.set_sensor_bypass(want_bypass)
-    return jsonify({"ok": True, "sensor_bypass": active})
+    return jsonify(
+        {
+            "ok": True,
+            "sensor_bypass": active,
+            "sensor_bypass_remaining_s": supervisor.get_bypass_remaining_s(),
+        }
+    )
 
 
 @app.route("/api/uart/reconnect", methods=["POST"])
@@ -1038,6 +1139,10 @@ def api_uart_reconnect():
 
 @app.route("/api/esp32/flash", methods=["POST"])
 def api_esp32_flash():
+    data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     with supervisor._lock:
         if supervisor.mode != "STOP":
             return jsonify({"ok": False, "error": "Перепрошивка дозволена лише в режимі STOP"}), 409
@@ -1082,6 +1187,10 @@ def api_esp32_flash():
 
 @app.route("/api/system/poweroff", methods=["POST"])
 def api_system_poweroff():
+    data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     with supervisor._lock:
         if supervisor.mode != "STOP":
             return jsonify({"ok": False, "error": "Вимкнення дозволено лише в режимі STOP"}), 409
