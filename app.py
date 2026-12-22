@@ -76,6 +76,44 @@ logging.getLogger().addHandler(ring_log_handler)
 
 app = Flask(__name__)
 
+NET_SWITCH_HELPER = "/usr/local/sbin/cart-net-switch"
+
+
+_net_confirm_lock = threading.Lock()
+_net_confirm_pending = False
+
+
+def _run_net_helper(*args: str, timeout_s: float) -> int:
+    proc = subprocess.run(
+        ["sudo", "-n", NET_SWITCH_HELPER, *args], capture_output=True, text=True, timeout=timeout_s
+    )
+    logger.info(
+        "cart-net-switch %s finished (rc=%d): %s",
+        " ".join(args),
+        proc.returncode,
+        (proc.stdout + " " + proc.stderr).strip(),
+    )
+    return proc.returncode
+
+
+@app.before_request
+def _confirm_network_switch():
+    """
+    After a Wi-Fi switch the previous network returns in 120 s. The first request from another
+    device proves that the new network works, so it cancels the return.
+    """
+    global _net_confirm_pending
+    if not _net_confirm_pending or request.remote_addr in ("127.0.0.1", "::1"):
+        return None
+    with _net_confirm_lock:
+        if not _net_confirm_pending:
+            return None
+        _net_confirm_pending = False
+    threading.Thread(
+        target=lambda: _run_net_helper("--confirm", timeout_s=10.0), name="NetConfirm", daemon=True
+    ).start()
+    return None
+
 
 @app.before_request
 def _csrf_same_origin_guard():
@@ -121,6 +159,7 @@ class RobotCartSupervisor:
         self._manual_right_pwm: int = 0
         self._manual_last_cmd_time: float = 0.0
         self._manual_last_seq: int = -1
+        self._manual_last_sid: Optional[str] = None
         self._manual_max_pwm: int = 178
         self._manual_front_blocked: bool = False
         self._manual_front_block_until: float = 0.0
@@ -158,6 +197,8 @@ class RobotCartSupervisor:
         self._last_logged_esp_state: str = ""
         self._last_logged_uv: bool = False
         self._last_logged_cam_fault: bool = False
+        self._seen_link_losses: int = 0
+        self._last_loop_error_log: float = 0.0
         self._esp_flash_lock = threading.Lock()
         self._esp_flashing: bool = False
         self._esp_flash_status: str = ""
@@ -224,6 +265,13 @@ class RobotCartSupervisor:
             normalized = "AUTO"
         elif normalized not in ("MANUAL", "STOP"):
             normalized = "STOP"
+        if normalized != "STOP" and self._esp_flashing:
+            logger.warning("Mode %s refused while the ESP32 is being flashed", normalized)
+            normalized = "STOP"
+
+        # The bench bypass switches both obstacle interlocks off: it never survives a switch to AUTO or STOP
+        if normalized != "MANUAL" and self.uart.is_sensor_bypass():
+            self.set_sensor_bypass(False)
 
         with self._lock:
             self.mode = normalized
@@ -249,6 +297,9 @@ class RobotCartSupervisor:
         return normalized
 
     def start_turn_calibration(self) -> Dict[str, Any]:
+        if self._esp_flashing:
+            return {"ok": False, "error": "Триває перепрошивка ESP32"}
+        self.set_sensor_bypass(False)
         with self._lock:
             self._turn_cal_active = True
             self._turn_cal_pwm = 80
@@ -301,8 +352,13 @@ class RobotCartSupervisor:
         }
 
     def set_sensor_bypass(self, enabled: bool) -> bool:
-        active = self.uart.set_sensor_bypass(enabled)
         with self._lock:
+            if enabled and self.mode == "AUTO":
+                logger.warning("Sensor bypass refused in AUTO mode")
+                enabled = False
+            if enabled != self.uart.is_sensor_bypass():
+                self.uart.set_sensor_bypass(enabled)
+            active = bool(enabled)
             if active:
                 self._bypass_deadline = time.monotonic() + 60.0
                 self._manual_front_blocked = False
@@ -334,16 +390,24 @@ class RobotCartSupervisor:
         joy_y: float,
         max_pwm: Optional[int] = None,
         seq: Optional[int] = None,
+        sid: Optional[str] = None,
     ) -> bool:
         joy_x = max(-1.0, min(1.0, float(joy_x)))
         joy_y = max(-1.0, min(1.0, float(joy_y)))
+        is_stop = joy_x == 0.0 and joy_y == 0.0
 
         with self._lock:
             if seq is not None:
+                # Late packets are dropped, but only within one page session: after F5 or on a second
+                # phone the counter starts from 1 again. A stop vector is never dropped.
                 seq_int = int(seq)
-                if seq_int <= self._manual_last_seq:
+                idle = (time.monotonic() - self._manual_last_cmd_time) > 1.0
+                if sid != self._manual_last_sid or idle:
+                    self._manual_last_sid = sid
+                    self._manual_last_seq = -1
+                if seq_int <= self._manual_last_seq and not is_stop:
                     return False
-                self._manual_last_seq = seq_int
+                self._manual_last_seq = max(self._manual_last_seq, seq_int)
             if max_pwm is not None:
                 self._manual_max_pwm = max(60, min(255, int(max_pwm)))
             limit = self._manual_max_pwm
@@ -613,242 +677,279 @@ class RobotCartSupervisor:
             prev_loop_time = loop_start
             fps_filtered = 0.90 * fps_filtered + 0.10 * (1.0 / dt)
 
-            # Sensors: (D1 Front, D2 Rear, D3 Left, D4 Right)
-            sensors_cm = self.uart.get_sensors_tuple()
-            d1_front, d2_rear, _, _ = sensors_cm
-            bypass = self.uart.is_sensor_bypass()
-            if bypass:
-                with self._lock:
-                    deadline = self._bypass_deadline
-                if deadline > 0.0 and loop_start >= deadline:
-                    logger.warning("Bench sensor_bypass auto-reset after 60 s timeout.")
-                    self.set_sensor_bypass(False)
-                    bypass = False
+            try:
+                self._control_tick(loop_start, fps_filtered)
+            except Exception:
+                self._on_control_error(loop_start)
 
-            frame, demo_bbox = self.camera.read_frame()
-            det = self.tracker.detect(
-                frame,
-                demo_bbox=demo_bbox,
-                d1_front_cm=d1_front,
-                sensor_bypass=bypass,
-            )
+            sleep_s = target_period - (time.monotonic() - loop_start)
+            if sleep_s > 0.001:
+                time.sleep(sleep_s)
 
-            urgent_stop_now = False
+    def _on_control_error(self, now: float) -> None:
+        """Any failure inside a control tick stops the cart; the operator has to restart the mode."""
+        self.uart.send_immediate_stop()
+        if self.mode != "STOP" or (now - self._last_loop_error_log) >= 5.0:
+            self._last_loop_error_log = now
+            logger.exception("Control loop error - cart stopped")
+        try:
+            if self.mode != "STOP":
+                self.set_mode("STOP")
+            self.pid.status_reason = "CONTROL_LOOP_ERROR"
+        except Exception:
+            logger.exception("Could not switch to STOP after a control loop error")
+
+    def _stop_on_link_loss(self) -> None:
+        """A lost USB link ends AUTO/MANUAL: the cart must not drive off by itself on reconnect."""
+        losses = self.uart.get_link_loss_count()
+        if losses == self._seen_link_losses:
+            return
+        self._seen_link_losses = losses
+        if self.mode != "STOP":
+            logger.error("ESP32 link lost in %s mode - switching to STOP", self.mode)
+            self.set_mode("STOP")
+
+    def _control_tick(self, loop_start: float, fps_filtered: float) -> None:
+        self._stop_on_link_loss()
+
+        # Sensors: (D1 Front, D2 Rear, D3 Left, D4 Right)
+        sensors_cm = self.uart.get_sensors_tuple()
+        d1_front, d2_rear, _, _ = sensors_cm
+        bypass = self.uart.is_sensor_bypass()
+        if bypass:
             with self._lock:
-                current_mode = self.mode
-                if self._turn_cal_active:
-                    yaw_deg, yaw_resp = self.yaw_estimator.update(frame, float(self.cfg.camera_hfov_deg))
-                    if yaw_resp >= 0.15 and abs(yaw_deg) >= 2.5 and self._turn_cal_pwm >= 80:
-                        pwm_hit = max(50, min(240, int(self._turn_cal_pwm)))
-                        self._turn_cal_active = False
-                        self._turn_cal_result_pwm = pwm_hit
-                        self._turn_cal_message = f"Авто-поріг знайдено: turn_min_pwm = {pwm_hit}"
-                        self.pid.update_gains(turn_min_pwm=pwm_hit)
-                        self.cfg.save_to_json()
-                        self.mode = "STOP"
-                        l_pwm = 0
-                        r_pwm = 0
-                        self.pid.status_reason = "TURN_CAL_AUTO_DONE"
-                    else:
-                        if (loop_start - self._turn_cal_last_step_t) >= 0.40:
-                            self._turn_cal_last_step_t = loop_start
-                            self._turn_cal_pwm += 10
-                            if self._turn_cal_pwm > 255:
-                                self._turn_cal_pwm = 255
-                                self._turn_cal_active = False
-                                self._turn_cal_message = "Досягнуто 255 без руху — перевірте живлення та підлогу"
-                                self.mode = "STOP"
-                        if self._turn_cal_active:
-                            l_pwm = self._turn_cal_pwm
-                            r_pwm = -self._turn_cal_pwm
-                            self.pid.status_reason = f"TURN_CAL ({self._turn_cal_pwm} PWM)"
-                        else:
-                            l_pwm = 0
-                            r_pwm = 0
-                            self.pid.status_reason = "TURN_CAL_DONE"
-                    metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": float(l_pwm)}
-                elif current_mode == "AUTO":
-                    if not self.uart.is_simulation_mode() and self.camera.source_type == "DEMO_SIMULATOR":
-                        self.yaw_estimator.reset()
-                        l_pwm = 0
-                        r_pwm = 0
-                        self.pid.status_reason = "CAMERA_FAULT_LOCKOUT"
-                        metrics: Dict[str, Any] = {
-                            "error_x": 0.0,
-                            "error_h": 0.0,
-                            "linear_pwm": 0.0,
-                            "angular_pwm": 0.0,
-                        }
-                    else:
-                        if self.pid.is_look_search_active():
-                            vis_yaw_deg, vis_yaw_resp = self.yaw_estimator.update(
-                                frame, float(self.cfg.camera_hfov_deg)
-                            )
-                        else:
-                            self.yaw_estimator.reset()
-                            vis_yaw_deg, vis_yaw_resp = None, 0.0
-                        l_pwm, r_pwm, metrics = self.pid.compute_auto_command(
-                            detected=det.detected,
-                            cx=det.cx,
-                            cy=det.cy,
-                            box_height=det.box_height,
-                            sensors_cm=sensors_cm,
-                            vx=det.vx,
-                            v_box_height=det.v_box_height,
-                            posture_state=det.posture_state,
-                            sensor_bypass=bypass,
-                            distance_m=det.distance_m,
-                            v_distance_mps=det.v_distance_mps,
-                            distance_source=det.distance_source,
-                            bearing_deg=det.bearing_deg,
-                            visual_yaw_deg=vis_yaw_deg,
-                            visual_yaw_response=vis_yaw_resp,
-                        )
-                elif current_mode == "MANUAL":
-                    if loop_start - self._manual_last_cmd_time > 0.60:
-                        self._manual_left_pwm = 0
-                        self._manual_right_pwm = 0
-                    l_pwm = self._manual_left_pwm
-                    r_pwm = self._manual_right_pwm
+                deadline = self._bypass_deadline
+            if deadline > 0.0 and loop_start >= deadline:
+                logger.warning("Bench sensor_bypass auto-reset after 60 s timeout.")
+                self.set_sensor_bypass(False)
+                bypass = False
+            elif self.mode == "AUTO":
+                self.set_sensor_bypass(False)
+                bypass = False
 
-                    # Front (D1) / rear (D2) protection in MANUAL mode:
-                    #   - Hard stop <= obstacle_stop_cm, released with 8 cm hysteresis + 0.35 s latch
-                    #     (avoids pulsing into soft-clothed legs when the reading jitters 32 <-> 38 cm)
-                    #   - Proportional slowdown between obstacle_stop_cm and obstacle_slow_cm (35..75 cm)
-                    #     so the cart does not hit an obstacle at full speed
-                    blocked_reason = ""
-                    slow_reason = ""
-                    if not bypass:
-                        stop_cm = int(self.cfg.obstacle_stop_cm)
-                        slow_cm = max(stop_cm + 5, int(self.cfg.obstacle_slow_cm))
-                        release_cm = stop_cm + 8
+        frame, demo_bbox = self.camera.read_frame()
+        det = self.tracker.detect(
+            frame,
+            demo_bbox=demo_bbox,
+            d1_front_cm=d1_front,
+            sensor_bypass=bypass,
+            us_seq=self.uart.get_stat_seq(),
+        )
 
-                        if d1_front <= stop_cm:
-                            self._manual_front_blocked = True
-                            self._manual_front_block_until = loop_start + 0.35
-                        elif (
-                            self._manual_front_blocked
-                            and d1_front >= release_cm
-                            and loop_start >= self._manual_front_block_until
-                        ):
-                            self._manual_front_blocked = False
-
-                        if d2_rear <= stop_cm:
-                            self._manual_rear_blocked = True
-                            self._manual_rear_block_until = loop_start + 0.35
-                        elif (
-                            self._manual_rear_blocked
-                            and d2_rear >= release_cm
-                            and loop_start >= self._manual_rear_block_until
-                        ):
-                            self._manual_rear_blocked = False
-
-                        # Front hard clamp (always permits backing away with negative PWM)
-                        if self._manual_front_blocked and (l_pwm > 0 or r_pwm > 0):
-                            l_pwm = min(0, l_pwm)
-                            r_pwm = min(0, r_pwm)
-                            blocked_reason = f"MANUAL_BLOCKED_FRONT ({d1_front}cm)"
-                        elif (
-                            d1_front < slow_cm
-                            and ((l_pwm > 0 and r_pwm >= 0) or (r_pwm > 0 and l_pwm >= 0))
-                        ):
-                            frac = max(0.0, (d1_front - stop_cm) / float(slow_cm - stop_cm))
-                            scale = max(0.25, min(1.0, frac))
-                            l_pwm = int(round(l_pwm * scale))
-                            r_pwm = int(round(r_pwm * scale))
-                            if 0 < l_pwm < self.cfg.min_effective_pwm:
-                                l_pwm = 0
-                            if 0 < r_pwm < self.cfg.min_effective_pwm:
-                                r_pwm = 0
-                            slow_reason = f"MANUAL_SLOW_FRONT ({d1_front}cm)"
-
-                        # Rear hard clamp (always permits pulling forward with positive PWM)
-                        if self._manual_rear_blocked and (l_pwm < 0 or r_pwm < 0):
-                            l_pwm = max(0, l_pwm)
-                            r_pwm = max(0, r_pwm)
-                            blocked_reason = f"MANUAL_BLOCKED_REAR ({d2_rear}cm)"
-                        elif (
-                            d2_rear < slow_cm
-                            and ((l_pwm < 0 and r_pwm <= 0) or (r_pwm < 0 and l_pwm <= 0))
-                        ):
-                            frac = max(0.0, (d2_rear - stop_cm) / float(slow_cm - stop_cm))
-                            scale = max(0.25, min(1.0, frac))
-                            l_pwm = int(round(l_pwm * scale))
-                            r_pwm = int(round(r_pwm * scale))
-                            if -self.cfg.min_effective_pwm < l_pwm < 0:
-                                l_pwm = 0
-                            if -self.cfg.min_effective_pwm < r_pwm < 0:
-                                r_pwm = 0
-                            if not slow_reason:
-                                slow_reason = f"MANUAL_SLOW_REAR ({d2_rear}cm)"
-                    else:
-                        self._manual_front_blocked = False
-                        self._manual_rear_blocked = False
-
-                    is_blocked_now = bool(blocked_reason)
-                    if is_blocked_now and not self._prev_manual_blocked and l_pwm == 0 and r_pwm == 0:
-                        urgent_stop_now = True
-                    self._prev_manual_blocked = is_blocked_now
-
-                    if blocked_reason:
-                        self.pid.status_reason = blocked_reason
-                    elif slow_reason:
-                        self.pid.status_reason = slow_reason
-                    elif l_pwm == 0 and r_pwm == 0:
-                        self.pid.status_reason = "MANUAL_IDLE"
-                    else:
-                        self.pid.status_reason = "MANUAL_BYPASS_DRIVING" if bypass else "MANUAL_DRIVING"
-                    metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
-                else:
-                    self._prev_manual_blocked = False
+        urgent_stop_now = False
+        with self._lock:
+            current_mode = self.mode
+            if self._turn_cal_active:
+                yaw_deg, yaw_resp = self.yaw_estimator.update(frame, float(self.cfg.camera_hfov_deg))
+                if yaw_resp >= 0.15 and abs(yaw_deg) >= 2.5 and self._turn_cal_pwm >= 80:
+                    pwm_hit = max(50, min(240, int(self._turn_cal_pwm)))
+                    self._turn_cal_active = False
+                    self._turn_cal_result_pwm = pwm_hit
+                    self._turn_cal_message = f"Авто-поріг знайдено: turn_min_pwm = {pwm_hit}"
+                    self.pid.update_gains(turn_min_pwm=pwm_hit)
+                    self.cfg.save_to_json()
+                    self.mode = "STOP"
                     l_pwm = 0
                     r_pwm = 0
-                    self.pid.status_reason = "EMERGENCY_OR_USER_STOP"
-                    metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
+                    self.pid.status_reason = "TURN_CAL_AUTO_DONE"
+                else:
+                    if (loop_start - self._turn_cal_last_step_t) >= 0.40:
+                        self._turn_cal_last_step_t = loop_start
+                        self._turn_cal_pwm += 10
+                        if self._turn_cal_pwm > 255:
+                            self._turn_cal_pwm = 255
+                            self._turn_cal_active = False
+                            self._turn_cal_message = "Досягнуто 255 без руху — перевірте живлення та підлогу"
+                            self.mode = "STOP"
+                    if self._turn_cal_active:
+                        l_pwm = self._turn_cal_pwm
+                        r_pwm = -self._turn_cal_pwm
+                        self.pid.status_reason = f"TURN_CAL ({self._turn_cal_pwm} PWM)"
+                    else:
+                        l_pwm = 0
+                        r_pwm = 0
+                        self.pid.status_reason = "TURN_CAL_DONE"
+                metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": float(l_pwm)}
+            elif current_mode == "AUTO":
+                if not self.uart.is_simulation_mode() and self.camera.source_type == "DEMO_SIMULATOR":
+                    self.yaw_estimator.reset()
+                    l_pwm = 0
+                    r_pwm = 0
+                    self.pid.status_reason = "CAMERA_FAULT_LOCKOUT"
+                    metrics: Dict[str, Any] = {
+                        "error_x": 0.0,
+                        "error_h": 0.0,
+                        "linear_pwm": 0.0,
+                        "angular_pwm": 0.0,
+                    }
+                else:
+                    if self.pid.needs_visual_yaw():
+                        vis_yaw_deg, vis_yaw_resp = self.yaw_estimator.update(
+                            frame, float(self.cfg.camera_hfov_deg)
+                        )
+                    else:
+                        self.yaw_estimator.reset()
+                        vis_yaw_deg, vis_yaw_resp = None, 0.0
+                    l_pwm, r_pwm, metrics = self.pid.compute_auto_command(
+                        detected=det.detected,
+                        cx=det.cx,
+                        cy=det.cy,
+                        box_height=det.box_height,
+                        box_width=det.box_width,
+                        sensors_cm=sensors_cm,
+                        vx=det.vx,
+                        v_box_height=det.v_box_height,
+                        posture_state=det.posture_state,
+                        sensor_bypass=bypass,
+                        distance_m=det.distance_m,
+                        v_distance_mps=det.v_distance_mps,
+                        distance_source=det.distance_source,
+                        bearing_deg=det.bearing_deg,
+                        visual_yaw_deg=vis_yaw_deg,
+                        visual_yaw_response=vis_yaw_resp,
+                    )
+            elif current_mode == "MANUAL":
+                if loop_start - self._manual_last_cmd_time > 0.60:
+                    self._manual_left_pwm = 0
+                    self._manual_right_pwm = 0
+                l_pwm = self._manual_left_pwm
+                r_pwm = self._manual_right_pwm
 
-                self._latest_det = det
-                self._left_pwm = l_pwm
-                self._right_pwm = r_pwm
-                self._pid_metrics = metrics
-                self._fps = fps_filtered
-                self._latest_raw_frame = frame
-                self._latest_sensors_cm = sensors_cm
-                self._frame_seq += 1
-                self._frame_cond.notify_all()
-                out_l, out_r = self._apply_motor_calibration(l_pwm, r_pwm)
-                cam_fault_now = self.pid.status_reason == "CAMERA_FAULT_LOCKOUT"
+                # Front (D1) / rear (D2) protection in MANUAL mode:
+                #   - Hard stop <= obstacle_stop_cm, released with 8 cm hysteresis + 0.35 s latch
+                #     (avoids pulsing into soft-clothed legs when the reading jitters 32 <-> 38 cm)
+                #   - Proportional slowdown between obstacle_stop_cm and obstacle_slow_cm (35..75 cm)
+                #     so the cart does not hit an obstacle at full speed
+                blocked_reason = ""
+                slow_reason = ""
+                if not bypass:
+                    stop_cm = int(self.cfg.obstacle_stop_cm)
+                    slow_cm = max(stop_cm + 5, int(self.cfg.obstacle_slow_cm))
+                    release_cm = stop_cm + 8
 
+                    if d1_front <= stop_cm:
+                        self._manual_front_blocked = True
+                        self._manual_front_block_until = loop_start + 0.35
+                    elif (
+                        self._manual_front_blocked
+                        and d1_front >= release_cm
+                        and loop_start >= self._manual_front_block_until
+                    ):
+                        self._manual_front_blocked = False
+
+                    if d2_rear <= stop_cm:
+                        self._manual_rear_blocked = True
+                        self._manual_rear_block_until = loop_start + 0.35
+                    elif (
+                        self._manual_rear_blocked
+                        and d2_rear >= release_cm
+                        and loop_start >= self._manual_rear_block_until
+                    ):
+                        self._manual_rear_blocked = False
+
+                    # Front hard clamp (always permits backing away with negative PWM)
+                    if self._manual_front_blocked and (l_pwm > 0 or r_pwm > 0):
+                        l_pwm = min(0, l_pwm)
+                        r_pwm = min(0, r_pwm)
+                        blocked_reason = f"MANUAL_BLOCKED_FRONT ({d1_front}cm)"
+                    elif (
+                        d1_front < slow_cm
+                        and ((l_pwm > 0 and r_pwm >= 0) or (r_pwm > 0 and l_pwm >= 0))
+                    ):
+                        frac = max(0.0, (d1_front - stop_cm) / float(slow_cm - stop_cm))
+                        scale = max(0.25, min(1.0, frac))
+                        l_pwm = int(round(l_pwm * scale))
+                        r_pwm = int(round(r_pwm * scale))
+                        if 0 < l_pwm < self.cfg.min_effective_pwm:
+                            l_pwm = 0
+                        if 0 < r_pwm < self.cfg.min_effective_pwm:
+                            r_pwm = 0
+                        slow_reason = f"MANUAL_SLOW_FRONT ({d1_front}cm)"
+
+                    # Rear hard clamp (always permits pulling forward with positive PWM)
+                    if self._manual_rear_blocked and (l_pwm < 0 or r_pwm < 0):
+                        l_pwm = max(0, l_pwm)
+                        r_pwm = max(0, r_pwm)
+                        blocked_reason = f"MANUAL_BLOCKED_REAR ({d2_rear}cm)"
+                    elif (
+                        d2_rear < slow_cm
+                        and ((l_pwm < 0 and r_pwm <= 0) or (r_pwm < 0 and l_pwm <= 0))
+                    ):
+                        frac = max(0.0, (d2_rear - stop_cm) / float(slow_cm - stop_cm))
+                        scale = max(0.25, min(1.0, frac))
+                        l_pwm = int(round(l_pwm * scale))
+                        r_pwm = int(round(r_pwm * scale))
+                        if -self.cfg.min_effective_pwm < l_pwm < 0:
+                            l_pwm = 0
+                        if -self.cfg.min_effective_pwm < r_pwm < 0:
+                            r_pwm = 0
+                        if not slow_reason:
+                            slow_reason = f"MANUAL_SLOW_REAR ({d2_rear}cm)"
+                else:
+                    self._manual_front_blocked = False
+                    self._manual_rear_blocked = False
+
+                is_blocked_now = bool(blocked_reason)
+                if is_blocked_now and not self._prev_manual_blocked and l_pwm == 0 and r_pwm == 0:
+                    urgent_stop_now = True
+                self._prev_manual_blocked = is_blocked_now
+
+                if blocked_reason:
+                    self.pid.status_reason = blocked_reason
+                elif slow_reason:
+                    self.pid.status_reason = slow_reason
+                elif l_pwm == 0 and r_pwm == 0:
+                    self.pid.status_reason = "MANUAL_IDLE"
+                else:
+                    self.pid.status_reason = "MANUAL_BYPASS_DRIVING" if bypass else "MANUAL_DRIVING"
+                metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
+            else:
+                self._prev_manual_blocked = False
+                l_pwm = 0
+                r_pwm = 0
+                self.pid.status_reason = "EMERGENCY_OR_USER_STOP"
+                metrics = {"error_x": 0.0, "error_h": 0.0, "linear_pwm": 0.0, "angular_pwm": 0.0}
+
+            self._latest_det = det
+            self._left_pwm = l_pwm
+            self._right_pwm = r_pwm
+            self._pid_metrics = metrics
+            self._fps = fps_filtered
+            self._latest_raw_frame = frame
+            self._latest_sensors_cm = sensors_cm
+            self._frame_seq += 1
+            self._frame_cond.notify_all()
+            out_l, out_r = self._apply_motor_calibration(l_pwm, r_pwm)
+            cam_fault_now = self.pid.status_reason == "CAMERA_FAULT_LOCKOUT"
+
+            # Still under the lock: a STOP request that arrives now must not be overwritten by the
+            # command computed a moment earlier for the previous mode.
             if urgent_stop_now:
                 self.uart.send_immediate_stop()
             else:
                 self.uart.set_motor_pwm(out_l, out_r)
 
-            esp_state_now = str(self.uart.get_telemetry().get("esp_state", ""))
-            if esp_state_now != self._last_logged_esp_state:
-                if self._last_logged_esp_state:
-                    if any(k in esp_state_now for k in ("TIMEOUT", "SENSOR_ERR", "OBSTACLE", "ESTOP")):
-                        logger.warning("ESP32 state changed: %s -> %s", self._last_logged_esp_state, esp_state_now)
-                    else:
-                        logger.info("ESP32 state changed: %s -> %s", self._last_logged_esp_state, esp_state_now)
-                self._last_logged_esp_state = esp_state_now
-
-            uv_now = self.tracker.undervoltage_now
-            if uv_now != self._last_logged_uv:
-                if uv_now:
-                    logger.warning("RPi4 5V low voltage (<4.63V) reported (PWM throttling disabled).")
+        esp_state_now = str(self.uart.get_telemetry().get("esp_state", ""))
+        if esp_state_now != self._last_logged_esp_state:
+            if self._last_logged_esp_state:
+                if any(k in esp_state_now for k in ("TIMEOUT", "SENSOR_ERR", "OBSTACLE", "ESTOP")):
+                    logger.warning("ESP32 state changed: %s -> %s", self._last_logged_esp_state, esp_state_now)
                 else:
-                    logger.info("RPi4 5V power recovered (undervoltage cleared).")
-                self._last_logged_uv = uv_now
+                    logger.info("ESP32 state changed: %s -> %s", self._last_logged_esp_state, esp_state_now)
+            self._last_logged_esp_state = esp_state_now
 
-            if cam_fault_now != self._last_logged_cam_fault:
-                if cam_fault_now:
-                    logger.error("CAMERA_FAULT_LOCKOUT: AUTO blocked because real camera is unavailable.")
-                self._last_logged_cam_fault = cam_fault_now
+        uv_now = self.tracker.undervoltage_now
+        if uv_now != self._last_logged_uv:
+            if uv_now:
+                logger.warning("RPi4 5V low voltage (<4.63V) reported (PWM throttling disabled).")
+            else:
+                logger.info("RPi4 5V power recovered (undervoltage cleared).")
+            self._last_logged_uv = uv_now
 
-            elapsed = time.monotonic() - loop_start
-            sleep_s = target_period - elapsed
-            if sleep_s > 0.001:
-                time.sleep(sleep_s)
+        if cam_fault_now != self._last_logged_cam_fault:
+            if cam_fault_now:
+                logger.error("CAMERA_FAULT_LOCKOUT: AUTO blocked because real camera is unavailable.")
+            self._last_logged_cam_fault = cam_fault_now
 
 
 supervisor = RobotCartSupervisor()
@@ -945,7 +1046,7 @@ def api_network():
             "mode": mode,
             "primary_url": primary_url,
             "profiles": profiles,
-            "can_switch": os.path.exists("/usr/local/sbin/cart-net-switch"),
+            "can_switch": os.path.exists(NET_SWITCH_HELPER),
         }
     )
 
@@ -961,15 +1062,14 @@ def api_network_switch():
             return jsonify({"ok": False, "error": "Перемикання мережі дозволено лише в режимі STOP"}), 409
 
     profile = str(data.get("profile", "")).strip()
-    if not profile or not re.fullmatch(r"[A-Za-z0-9._\-' ]{1,64}", profile):
+    if not profile or not re.fullmatch(r"[A-Za-z0-9._'][A-Za-z0-9._\-' ]{0,63}", profile):
         return jsonify({"ok": False, "error": "Некоректна назва Wi-Fi профілю"}), 400
 
     valid_names = {p["name"] for p in _list_wifi_profiles()}
     if valid_names and profile not in valid_names:
         return jsonify({"ok": False, "error": f"Профіль '{profile}' не знайдено в NetworkManager"}), 400
 
-    helper = "/usr/local/sbin/cart-net-switch"
-    if not os.path.exists(helper):
+    if not os.path.exists(NET_SWITCH_HELPER):
         return jsonify(
             {
                 "ok": False,
@@ -978,28 +1078,22 @@ def api_network_switch():
         ), 503
 
     def _do_switch():
+        global _net_confirm_pending
         time.sleep(0.8)
         try:
-            proc = subprocess.run(
-                ["sudo", "-n", helper, profile],
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-            )
-            logger.info(
-                "Network switch to '%s' finished (rc=%d): %s",
-                profile,
-                proc.returncode,
-                (proc.stdout + " " + proc.stderr).strip(),
-            )
+            if _run_net_helper(profile, timeout_s=70.0) == 0:
+                with _net_confirm_lock:
+                    _net_confirm_pending = True
         except Exception as exc:
             logger.error("Network switch to '%s' failed: %s", profile, exc)
 
     threading.Thread(target=_do_switch, name="NetSwitchThread", daemon=True).start()
     hint = (
-        "Підключіться до Wi-Fi CART-AP і відкрийте http://192.168.4.1 або http://cart.local"
+        "Підключіться до Wi-Fi CART-AP і відкрийте http://192.168.4.1 протягом 2 хв, "
+        "інакше повернеться попередня мережа"
         if profile == "cartap"
-        else f"Перемикаємося на '{profile}' (якщо недоступна — через 15 с повернеться CART-AP)"
+        else f"Перемикаємося на '{profile}'. Відкрийте сторінку візка в цій мережі протягом 2 хв, "
+        "інакше повернеться попередня"
     )
     return jsonify({"ok": True, "profile": profile, "message": hint})
 
@@ -1120,6 +1214,10 @@ def api_logs_clear():
 def api_mode():
     data = request.get_json(silent=True) or {}
     requested = str(data.get("mode", "STOP"))
+    if requested.strip().upper() != "STOP":  # STOP is always free, starting to move is not
+        pin_err = _check_admin_pin(data)
+        if pin_err is not None:
+            return pin_err
     active_mode = supervisor.set_mode(requested)
     return jsonify({"ok": True, "mode": active_mode})
 
@@ -1142,9 +1240,15 @@ def api_manual():
             max_pwm = None
         raw_seq = data.get("seq")
         seq = int(raw_seq) if raw_seq is not None else None
+        raw_sid = data.get("sid")
+        sid = str(raw_sid)[:64] if raw_sid is not None else None
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "Invalid numeric manual vector"}), 400
-    applied = supervisor.set_manual_vector(joy_x, joy_y, max_pwm, seq=seq)
+    if joy_x != 0.0 or joy_y != 0.0:
+        pin_err = _check_admin_pin(data)
+        if pin_err is not None:
+            return pin_err
+    applied = supervisor.set_manual_vector(joy_x, joy_y, max_pwm, seq=seq, sid=sid)
     return jsonify({"ok": True, "dropped": not applied})
 
 
@@ -1208,6 +1312,8 @@ def api_sensor_bypass():
     if pin_err is not None:
         return pin_err
     want_bypass = bool(data.get("bypass", False))
+    if want_bypass and supervisor.mode == "AUTO":
+        return jsonify({"ok": False, "error": "Обхід датчиків недоступний в режимі АВТО"}), 409
     active = supervisor.set_sensor_bypass(want_bypass)
     return jsonify(
         {
@@ -1224,8 +1330,12 @@ def api_uart_reconnect():
     return jsonify({"ok": True, "connected": connected, "port": supervisor.cfg.serial_port})
 
 
-@app.route("/api/esp32/flash", methods=["POST"])
+@app.route("/api/esp32/flash", methods=["GET", "POST"])
 def api_esp32_flash():
+    if request.method == "GET":
+        return jsonify(
+            {"ok": True, "flashing": supervisor._esp_flashing, "status": supervisor._esp_flash_status}
+        )
     data = request.get_json(silent=True) or {}
     pin_err = _check_admin_pin(data)
     if pin_err is not None:
@@ -1243,16 +1353,21 @@ def api_esp32_flash():
 
     port = supervisor.cfg.serial_port
 
+    supervisor._esp_flashing = True
+
     def _run_flash():
-        supervisor._esp_flashing = True
         supervisor._esp_flash_status = "Перепрошивка ESP32..."
         try:
             logger.info("Starting ESP32 firmware flash via %s (port=%s)", script_path, port)
+            # The script must not stop robot-cart.service here: it runs inside that service. The app
+            # releases the serial port itself instead.
+            supervisor.uart.suspend()
             proc = subprocess.run(
                 ["bash", script_path, port],
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=900,
+                env={**os.environ, "CART_FLASH_FROM_APP": "1"},
             )
             out = (proc.stdout + "\n" + proc.stderr).strip()
             if proc.returncode == 0:
@@ -1265,6 +1380,7 @@ def api_esp32_flash():
             supervisor._esp_flash_status = f"Помилка: {exc}"
             logger.error("ESP32 flash exception: %s", exc)
         finally:
+            supervisor.uart.resume()
             supervisor._esp_flashing = False
             supervisor._esp_flash_lock.release()
 
@@ -1306,6 +1422,9 @@ def api_system_poweroff():
 @app.route("/api/calibrate_distance", methods=["POST"])
 def api_calibrate_distance():
     data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     try:
         dist_m = float(data.get("distance_m", 1.25))
         if not math.isfinite(dist_m):
@@ -1330,11 +1449,18 @@ def api_calibrate_distance():
 
 @app.route("/api/calibrate_turn/start", methods=["POST"])
 def api_calibrate_turn_start():
-    return jsonify(supervisor.start_turn_calibration())
+    pin_err = _check_admin_pin(request.get_json(silent=True))
+    if pin_err is not None:
+        return pin_err
+    res = supervisor.start_turn_calibration()
+    return jsonify(res), (200 if res.get("ok") else 409)
 
 
 @app.route("/api/calibrate_turn/confirm", methods=["POST"])
 def api_calibrate_turn_confirm():
+    pin_err = _check_admin_pin(request.get_json(silent=True))
+    if pin_err is not None:
+        return pin_err
     return jsonify(supervisor.confirm_turn_calibration())
 
 
@@ -1346,6 +1472,9 @@ def api_calibrate_turn_cancel():
 @app.route("/api/target_lock", methods=["POST"])
 def api_target_lock():
     data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     want_lock = bool(data.get("lock", True))
     locked = supervisor.tracker.set_target_color_lock(want_lock)
     return jsonify({"ok": True, "target_locked": locked})
@@ -1366,6 +1495,9 @@ def api_operators_list():
 @app.route("/api/operators/scan", methods=["POST"])
 def api_operators_scan():
     data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     name = str(data.get("name", "")).strip()
     try:
         duration_s = float(data.get("duration_s", 4.5))
@@ -1389,6 +1521,9 @@ def api_operators_cancel():
 
 @app.route("/api/operators/<op_id>", methods=["DELETE"])
 def api_operators_delete(op_id: str):
+    pin_err = _check_admin_pin()
+    if pin_err is not None:
+        return pin_err
     removed = supervisor.tracker.operator_db.delete_operator(op_id)
     if not removed:
         return jsonify({"ok": False, "error": "Оператора не знайдено"}), 404
@@ -1399,6 +1534,9 @@ def api_operators_delete(op_id: str):
 @app.route("/api/operators/whitelist", methods=["POST"])
 def api_operators_whitelist():
     data = request.get_json(silent=True) or {}
+    pin_err = _check_admin_pin(data)
+    if pin_err is not None:
+        return pin_err
     enabled = bool(data.get("whitelist_only", False))
     active = supervisor.tracker.operator_db.set_whitelist_only(enabled)
     logger.info("Operator whitelist-only mode set to: %s", active)
