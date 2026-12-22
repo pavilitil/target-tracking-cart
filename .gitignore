@@ -20,6 +20,7 @@ models/*_ncnn_model/
 
 # Runtime persisted settings & 360° operator Re-ID database
 settings.json
+settings.json.*.bak
 .settings_*.tmp
 operators.json
 .operators_*.tmp

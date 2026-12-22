@@ -4,14 +4,16 @@ Hardware: Waveshare OV5647 CSI camera (640x480 @ 30 FPS), ESP32 DevKit V1 over U
 (/dev/ttyUSB0 @ 115200 baud), 4WD drive with 4x JGY-370 12V 160 RPM worm gear motors on
 2x L298N (2 kHz PWM), four HC-SR04 sensors (D1 Front, D2 Rear, D3 Left, D4 Right).
 
-The 31 tunable settings are persisted to `settings.json` and loaded at start-up
-(see `CartConfig.load_from_json()`, `save_to_json()`, `reset_to_defaults()`).
+The tunable settings (`PERSISTED_SETTINGS` + `PERSISTED_BOOL_SETTINGS`) are kept in `settings.json`
+and loaded at start-up, so that file overrides the defaults below. When new code needs other
+values, raise `SETTINGS_VERSION` and add a migration: the file is then updated once, with a backup.
 """
 
 import json
 import logging
 import math
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar, Dict, List, Mapping, Tuple
@@ -19,8 +21,29 @@ from typing import Any, ClassVar, Dict, List, Mapping, Tuple
 logger = logging.getLogger("CartConfig")
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SETTINGS_FILE = "settings.json"
-OPERATORS_FILE = "operators.json"
+# The environment variables let the tests run without touching the cart's own files
+SETTINGS_FILE = os.environ.get("CART_SETTINGS_FILE", "settings.json")
+OPERATORS_FILE = os.environ.get("CART_OPERATORS_FILE", "operators.json")
+
+SETTINGS_VERSION = 2
+# Version 2 (follow-v2 safety fixes): values tuned for 100% PWM are replaced once by the defaults of
+# this file. Camera, Re-ID, wheel balance, following distance and the calibrated turn_min_pwm stay.
+SETTINGS_RESET_IN_V2 = (
+    "obstacle_stop_cm",
+    "obstacle_slow_cm",
+    "ai_full_power_mode",
+    "drive_min_pwm",
+    "min_effective_pwm",
+    "kp_lin",
+    "kd_lin",
+    "follow_band_m",
+    "steer_kp_deg",
+    "steer_deadband_deg",
+    "steer_lead_s",
+    "k_curve",
+    "pivot_threshold_deg",
+    "corner_search_enabled",
+)
 
 
 @dataclass
@@ -84,14 +107,17 @@ class CartConfig:
     hold_band_near_px: int = 65
 
     # --- Proportional Bearing Steering & Curve Mixing ---
-    steer_kp_deg: float = 6.0           # Steering gain (PWM per degree of predicted bearing)
+    steer_kp_deg: float = 4.0           # Steering gain (PWM per degree of predicted bearing); 6 weaves at speed
     steer_deadband_deg: float = 3.0     # Bearing deadband around center (deg)
     steer_lead_s: float = 0.15          # Lead time on bearing rate (s) to avoid overshoot
     k_curve: float = 0.90               # Max inner-track slowdown ratio in curve (0.90 -> inner down to 10%/0)
-    pivot_threshold_deg: float = 8.0    # Pivot in place when stationary and |e_pred| > this (deg)
+    pivot_threshold_deg: float = 13.0   # Pivot in place when stationary and |e_pred| > this (deg)
+    pivot_stop_lead_s: float = 0.16     # Cut a pivot this long before the bearing is reached (camera + UART + coasting)
+    pivot_max_s: float = 1.6            # Longest single pivot burst
+    pivot_settle_s: float = 0.35        # Standstill after a burst until a fresh, sharp frame is processed
     turn_min_pwm: int = 255             # Breakaway PWM for 4WD in-place pivot (100% for JGY-370 + L298N)
     turn_max_pwm: int = 255             # Max PWM for 4WD in-place pivot
-    ai_full_power_mode: bool = True     # Keep outer track at 100% (speed_max_forward_pwm) in AI drive/turns
+    ai_full_power_mode: bool = False    # True = always 100% PWM in AUTO (jerky, stops late); False = speed grows with distance
     steer_kp: float = 1.60              # Legacy compat (not persisted)
     steer_ki: float = 0.015             # Legacy compat (not persisted)
     steer_kd: float = 0.085             # Legacy compat (not persisted)
@@ -99,8 +125,8 @@ class CartConfig:
     steer_max_pwm: int = 255            # Legacy compat (not persisted)
 
     # --- Linear Speed Controller (Proportional + Derivative on distance in meters) ---
-    kp_lin: float = 1.20                # Normalized speed gain per meter error
-    kd_lin: float = 0.25                # Normalized damping gain per (m/s) distance rate
+    kp_lin: float = 1.00                # Normalized speed gain per meter error
+    kd_lin: float = 0.35                # Normalized damping gain per (m/s) distance rate
     speed_kp: float = 1.50              # Legacy compat (not persisted)
     speed_ki: float = 0.020             # Legacy compat (not persisted)
     speed_kd: float = 0.140             # Legacy compat (not persisted)
@@ -123,12 +149,14 @@ class CartConfig:
     search_pause_s: float = 0.35        # Pause duration between LOOK steps for clean camera frame (s)
     search_max_deg: float = 90.0        # Total max yaw sweep before stopping with TARGET_LOST (deg)
     search_turn_rate_deg_s: float = 35.0  # Time-based yaw fallback when phaseCorrelate response is low
+    search_turn_budget_s: float = 5.0   # Total turning time per LOOK search, whatever the measured angle
     search_pivot_max_s: float = 3.8     # Legacy compat (not persisted)
     search_pivot_pwm: int = 255         # Legacy compat (not persisted)
 
     # --- Motor PWM & Calibration Limits ---
     max_pwm: int = 255
-    min_effective_pwm: int = 38         # Realistic JGY-370 worm-gear breakaway threshold via L298N
+    min_effective_pwm: int = 38         # Dead zone: smaller commands are sent as 0 (joystick and ESP32)
+    drive_min_pwm: int = 95             # Lowest PWM that AUTO uses to drive off (must move the loaded cart)
     motor_trim: float = 0.0             # -0.25..+0.25 balance left vs right gearbox friction
     invert_left_motor: bool = False     # Hardware polarity handled on ESP32 AFTER obstacle interlock
     invert_right_motor: bool = False    # Only enable here if ESP32 INVERT_* is false & wires swapped
@@ -139,6 +167,7 @@ class CartConfig:
     serial_timeout_s: float = 0.05
     uart_tx_rate_hz: int = 25           # Send <CMD,L,R[,1]> every 40 ms (well inside 400ms watchdog)
     uart_rx_timeout_s: float = 0.60     # RPi-side stale ESP32 telemetry timeout
+    command_max_age_s: float = 0.30     # Control loop silent for this long -> UART sends 0,0 instead of the last PWM
     allow_simulation: str = "auto"      # "auto" (off on Raspberry Pi) | "always" | "never"
 
     # --- Ultrasonic safety thresholds (D1 Front, D2 Rear, D3 Left, D4 Right) ---
@@ -177,6 +206,7 @@ class CartConfig:
         "follow_band_m": (0.05, 0.50),
         "speed_max_forward_pwm": (60, 255),
         "min_effective_pwm": (15, 90),
+        "drive_min_pwm": (40, 200),
         "motor_trim": (-0.25, 0.25),
         # Group 4: Linear Speed & Proportional Bearing Steering
         "kp_lin": (0.0, 10.0),
@@ -216,7 +246,7 @@ class CartConfig:
         return res
 
     def reset_to_defaults(self, path: str = SETTINGS_FILE, save: bool = True) -> bool:
-        """Restores all 31 persisted tunables to factory defaults."""
+        """Restores all persisted tunables to factory defaults."""
         defaults = type(self)()
         for name in self.PERSISTED_SETTINGS:
             setattr(self, name, getattr(defaults, name))
@@ -275,7 +305,10 @@ class CartConfig:
         return clean, errors
 
     def load_from_json(self, path: str = SETTINGS_FILE) -> bool:
-        """Loads persisted tunables. Returns True if the file was read and applied."""
+        """
+        Loads persisted tunables. Returns True if the file was read and applied. A file written by
+        an older version of the program is migrated once; the original stays in `<file>.v<N>.bak`.
+        """
         full_path = self._settings_path(path)
         try:
             with open(full_path, "r", encoding="utf-8") as fh:
@@ -289,18 +322,36 @@ class CartConfig:
             logger.warning("%s is not a JSON object - keeping default settings", full_path)
             return False
 
+        try:
+            version = int(data.get("settings_version", 1))
+        except (TypeError, ValueError):
+            version = 1
+        migrate = version < SETTINGS_VERSION
+        if migrate:
+            defaults = type(self).default_settings_dict()
+            changed = {k: defaults[k] for k in SETTINGS_RESET_IN_V2 if data.get(k) != defaults[k]}
+            for key, value in changed.items():
+                logger.warning("Settings v%d -> v%d: %s %r -> %r", version, SETTINGS_VERSION, key, data.get(key), value)
+            try:
+                shutil.copy2(full_path, f"{full_path}.v{version}.bak")
+            except OSError as exc:
+                logger.warning("Cannot back up %s (%s)", full_path, exc)
+            data = {**data, **changed}
+
         clean, errors = self.validate_settings(data)
         for err in errors:
             logger.warning("Ignoring invalid value in %s - %s", full_path, err)
         for name, value in clean.items():
             setattr(self, name, value)
         logger.info("Loaded %d setting(s) from %s", len(clean), full_path)
+        if migrate:
+            self.save_to_json(path)
         return True
 
     def save_to_json(self, path: str = SETTINGS_FILE) -> bool:
         """Atomically writes persisted tunables (temp file + fsync + rename). Skips disk write if unchanged."""
         full_path = self._settings_path(path)
-        current_data = self.settings_dict()
+        current_data = {"settings_version": SETTINGS_VERSION, **self.settings_dict()}
         try:
             if os.path.exists(full_path):
                 with open(full_path, "r", encoding="utf-8") as existing_fh:
