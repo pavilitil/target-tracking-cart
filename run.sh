@@ -14,7 +14,7 @@ if [ ! -d "venv" ] || [ ! -x "venv/bin/python" ]; then
     ./venv/bin/pip install --upgrade pip
     # CPU-only PyTorch avoids downloading ~3 GB of unnecessary NVIDIA CUDA libraries on RPi4 / laptops
     ./venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-    ./venv/bin/pip install -r requirements.txt ncnn
+    ./venv/bin/pip install -r requirements.txt
 fi
 
 if [ -e /dev/ttyUSB0 ] && ! groups "$USER" | grep -qE '\bdialout\b'; then

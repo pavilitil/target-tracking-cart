@@ -38,25 +38,28 @@ if [[ -z "$HOME_CON" ]]; then
   HOME_CON="$(nmcli -t -f NAME,TYPE,DEVICE con show --active | awk -F: '$2=="802-11-wireless" && $3=="wlan0" {print $1; exit}')"
 fi
 
+HOME_PRIO=0
 if [[ -n "$HOME_CON" && "$HOME_CON" != "$AP_CON" ]]; then
+  HOME_PRIO="$(nmcli -g connection.autoconnect-priority con show "$HOME_CON" 2>/dev/null || echo 0)"
+fi
+if [[ "$HOME_PRIO" =~ ^[0-9]+$ && "$HOME_PRIO" -gt 100 ]]; then
+  echo "Active profile '$HOME_CON' is a mobile hotspot (priority ${HOME_PRIO}) - leaving it as is."
+elif [[ -n "$HOME_CON" && "$HOME_CON" != "$AP_CON" ]]; then
   echo "Setting stationary Wi-Fi profile '$HOME_CON' autoconnect-priority to 50 (below mobile hotspots)..."
   nmcli con modify "$HOME_CON" connection.autoconnect yes connection.autoconnect-priority 50
 else
   echo "WARNING: Active home Wi-Fi profile on wlan0 not detected; skipping priority 50."
 fi
 
-if nmcli -t -f NAME con show | grep -Fxq "$AP_CON"; then
-  echo "Removing previous '$AP_CON' profile..."
-  nmcli con delete "$AP_CON"
+if ! nmcli -t -f NAME con show | grep -Fxq "$AP_CON"; then
+  echo "Creating AP profile '$AP_CON'..."
+  nmcli con add type wifi ifname wlan0 con-name "$AP_CON" autoconnect yes ssid "$AP_SSID"
 fi
 
-echo "Creating AP profile '$AP_CON' (SSID=${AP_SSID}, ${AP_IP}, priority ${AP_PRIO}) — NOT activating now..."
-nmcli con add \
-  type wifi \
-  ifname wlan0 \
-  con-name "$AP_CON" \
-  autoconnect yes \
-  ssid "$AP_SSID" -- \
+# Modified in place: deleting an active AP profile would drop everyone who is connected through it
+echo "Configuring '$AP_CON' (SSID=${AP_SSID}, ${AP_IP}, priority ${AP_PRIO}) — NOT activating now..."
+nmcli con modify "$AP_CON" \
+  802-11-wireless.ssid "$AP_SSID" \
   802-11-wireless.mode ap \
   802-11-wireless.band bg \
   802-11-wireless.channel 6 \
@@ -97,11 +100,13 @@ address=/cart.local/192.168.4.1
 address=/cart/192.168.4.1
 DNS
 
-echo "Configuring persistent port 80 -> 5000 redirect in /etc/nftables.conf..."
+echo "Configuring persistent port 80 -> 5000 redirect..."
 NFT_TMP="$(mktemp)"
 cat > "$NFT_TMP" <<'NFT'
 #!/usr/sbin/nft -f
-flush ruleset
+# Only this table is replaced: rules of NetworkManager, Tailscale, Docker etc. stay untouched
+table ip cart_nat
+delete table ip cart_nat
 
 table ip cart_nat {
     chain prerouting {
@@ -115,14 +120,23 @@ table ip cart_nat {
 }
 NFT
 nft -c -f "$NFT_TMP"
-install -m 0644 "$NFT_TMP" /etc/nftables.conf
+mkdir -p /etc/nftables.d
+NFT_CART="/etc/nftables.d/robot-cart.nft"
+install -m 0644 "$NFT_TMP" "$NFT_CART"
 rm -f "$NFT_TMP"
-nft -f /etc/nftables.conf
+if [[ ! -f /etc/nftables.conf ]] || grep -q 'cart_nat' /etc/nftables.conf; then
+  # Missing, or written by an older version of this script
+  [[ -f /etc/nftables.conf ]] && cp -a /etc/nftables.conf /etc/nftables.conf.cart.bak
+  printf '#!/usr/sbin/nft -f\ninclude "%s"\n' "$NFT_CART" > /etc/nftables.conf
+elif ! grep -qF "$NFT_CART" /etc/nftables.conf; then
+  printf '\ninclude "%s"\n' "$NFT_CART" >> /etc/nftables.conf
+fi
+nft -f "$NFT_CART"
 systemctl enable nftables
 
 echo ""
 echo "=== DONE ==="
-echo "AP profile '$AP_CON' created (SSID: ${AP_SSID}, IP: 192.168.4.1, priority 10) — NOT activated so SSH stays up."
+echo "AP profile '$AP_CON' ready (SSID: ${AP_SSID}, IP: 192.168.4.1, priority ${AP_PRIO}) — NOT activated so SSH stays up."
 echo "Web UI URLs: http://192.168.4.1 (in AP mode) or http://cart.local (mDNS)."
 if [[ -n "$HOME_CON" ]]; then
   echo "To switch back to home Wi-Fi after testing AP: sudo nmcli con up \"$HOME_CON\""

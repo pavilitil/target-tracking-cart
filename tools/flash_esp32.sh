@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Compile and flash ESP32 slave firmware (v2.0.0) directly from Raspberry Pi 4.
+# Compile and flash the ESP32 slave firmware directly from Raspberry Pi 4.
+# The sketch is compiled first; robot-cart.service is stopped only for the upload itself. When the
+# web app runs this script (CART_FLASH_FROM_APP=1), the app has already released the port and the
+# service must stay up: stopping it would kill this script too.
 # Usage: ./tools/flash_esp32.sh [PORT] [FQBN]
 #   PORT defaults to /dev/ttyUSB0
 #   FQBN defaults to esp32:esp32:esp32
@@ -26,8 +29,13 @@ if [[ ! -e "$PORT" ]]; then
   exit 1
 fi
 
+echo "Compiling $SKETCH_DIR for $FQBN..."
+arduino-cli compile --fqbn "$FQBN" "$SKETCH_DIR"
+
 SERVICE_WAS_ACTIVE=0
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet robot-cart.service; then
+if [[ "${CART_FLASH_FROM_APP:-0}" == "1" ]]; then
+  echo "Started by the web app: robot-cart.service stays up."
+elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet robot-cart.service; then
   SERVICE_WAS_ACTIVE=1
   echo "Stopping robot-cart.service..."
   sudo systemctl stop robot-cart.service
@@ -40,9 +48,6 @@ restart_service() {
   fi
 }
 trap restart_service EXIT
-
-echo "Compiling $SKETCH_DIR for $FQBN..."
-arduino-cli compile --fqbn "$FQBN" "$SKETCH_DIR"
 
 echo "Uploading to $PORT..."
 arduino-cli upload -p "$PORT" --fqbn "$FQBN" "$SKETCH_DIR"

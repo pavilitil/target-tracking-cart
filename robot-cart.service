@@ -12,6 +12,8 @@ Environment=OMP_WAIT_POLICY=PASSIVE
 Environment=GOMP_SPINCOUNT=0
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
+# Optional: CART_ADMIN_PIN=1234 (file mode 0600). Kept outside the repository and this unit.
+EnvironmentFile=-/etc/default/robot-cart
 ExecStart=/home/pi/target-tracking-cart/run.sh
 TimeoutStopSec=10
 Restart=on-failure

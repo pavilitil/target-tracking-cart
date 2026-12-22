@@ -6,8 +6,8 @@
 #
 # Recommended priorities:
 #   110..130  Mobile hotspots (highest — always preferred when phone hotspot is on)
+#   80        The cart's own AP (cartap / CART-AP @ 192.168.4.1)
 #   50        Stationary / home / lab Wi-Fi (e.g. LabWiFi)
-#   10        Fallback AP (cartap / CART-AP @ 192.168.4.1)
 
 120|mobile-phone1|MyPhoneHotspot|CHANGE_ME_MIN8
 115|mobile-phone2|SecondHotspot|CHANGE_ME_MIN8

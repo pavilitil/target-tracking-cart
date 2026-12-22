@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Configure multiple Wi-Fi profiles in NetworkManager with mobile hotspots prioritized
-# ABOVE stationary Wi-Fi (priority 50) and fallback AP `cartap` (priority 10).
+# (110..130) ABOVE the cart's own AP `cartap` (80) and stationary Wi-Fi (50).
 #
 # Does NOT switch the active connection so your SSH session stays alive.
 #
