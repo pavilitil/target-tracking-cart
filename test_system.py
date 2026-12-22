@@ -9,18 +9,30 @@ Test suites (run as a script; no hardware needed):
   6. Settings persistence, validation, reset_to_defaults()
   7. MANUAL mode front/rear clamp, bench bypass, motor trim/inversion
   8. Flask UI, PWA manifest, REST endpoints
+  9. follow-v2 geometry, curve steering, closed-loop stability, and LOOK search
 """
 
+from collections import deque
 import json
+import math
 import os
 import tempfile
 import time
+import cv2
 import numpy as np
 
 from config import CartConfig
 from pid_controller import DualPIDCartController
 from uart_comm import UARTBridge
-from vision_tracker import AlphaBetaFilter1D, OperatorDatabase, PersonTracker, extract_dual_zone_hist
+from vision_tracker import (
+    AlphaBetaFilter1D,
+    OperatorDatabase,
+    PersonTracker,
+    VisualYawEstimator,
+    compute_camera_focal_px,
+    estimate_distance,
+    extract_dual_zone_hist,
+)
 
 
 def _make_person_frame(
@@ -405,7 +417,7 @@ def test_5_uart_protocol_and_sensor_bypass():
 def test_6_31_settings_persistence_and_reset():
     cfg = CartConfig()
     all_settings = cfg.settings_dict()
-    assert len(all_settings) == 38, f"Expected 38 persisted settings after T4, got {len(all_settings)}"
+    assert len(all_settings) == 36, f"Expected 36 persisted settings after T5, got {len(all_settings)}"
 
     clean, errors = CartConfig.validate_settings({
         "yolo_conf_threshold": "0,55",
@@ -571,7 +583,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/api/telemetry")
         assert res.status_code == 200
         telem = res.get_json()
-        assert len(telem["settings"]) == 38
+        assert len(telem["settings"]) == 36
         assert "d1_front" in telem["sensors"] and "d2_rear" in telem["sensors"]
         assert "distance_confidence" in telem["vision"] and "bearing_deg" in telem["vision"]
         assert "turn_calibration" in telem
@@ -628,6 +640,192 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
     print("[PASS] 8/8 Flask UI, PWA manifest, REST endpoints.")
 
 
+def test_9_follow_v2_geometry_steering_and_look_search():
+    # (a) Geometric distance hierarchy & CLIPPED_NEAR non-blocking
+    gcfg = CartConfig(
+        camera_height_m=0.19,
+        camera_pitch_deg=0.0,
+        camera_hfov_deg=53.5,
+        person_height_m=1.75,
+        frame_width=640,
+        frame_height=480,
+    )
+    f = compute_camera_focal_px(gcfg.frame_width, gcfg.camera_hfov_deg)
+    for d in (1.0, 1.25, 1.5, 2.0):
+        y2 = int(round(gcfg.frame_height * 0.5 + f * math.tan(math.atan(gcfg.camera_height_m / d))))
+        y1 = max(0, int(round(y2 - f * gcfg.person_height_m / d)))
+        bw = max(20, int(round(f * 0.45 / d)))
+        bbox = (320 - bw // 2, y1, 320 + bw // 2, y2)
+
+        d_est, src, conf = estimate_distance(bbox, d1_front_cm=None, bearing_rad=0.0, cfg=gcfg)
+        assert src == "GROUND" and conf >= 0.75, f"Expected GROUND at {d}m, got {src}/{conf}"
+        assert abs(d_est - d) / d < 0.10, f"GROUND error >10% at {d}m: got {d_est}"
+
+        d_fus, src_fus, conf_fus = estimate_distance(
+            bbox, d1_front_cm=int(round(d * 100)), bearing_rad=0.0, cfg=gcfg
+        )
+        assert src_fus == "US+GROUND" and conf_fus >= 0.90
+        assert abs(d_fus - d) / d < 0.10, f"US+GROUND error >10% at {d}m: got {d_fus}"
+
+        # Wall behind legs (+1.2 m) must be rejected by the 0.6 m guard
+        d_wall, src_wall, _ = estimate_distance(
+            bbox, d1_front_cm=int(round((d + 1.2) * 100)), bearing_rad=0.0, cfg=gcfg
+        )
+        assert src_wall == "GROUND" and abs(d_wall - d) / d < 0.10, (
+            f"Far US wall leaked into estimate at {d}m: {d_wall} ({src_wall})"
+        )
+
+    # CLIPPED_NEAR must NOT block movement
+    ctrl_clip = DualPIDCartController(gcfg)
+    for i in range(6):
+        l_c, r_c, _ = ctrl_clip.compute_auto_command(
+            detected=True, cx=320, cy=240, box_height=460,
+            sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0,
+            now=10.0 + i * 0.033, posture_state="CLIPPED_NEAR",
+            distance_m=1.65, distance_source="GROUND"
+        )
+    assert l_c > 0 and r_c > 0 and "POSTURE_HOLD" not in ctrl_clip.status_reason
+
+    # (b) Curve steering: inner track never reverses while moving forward
+    for bearing in (5.0, 12.0, 25.0):
+        ctrl_pos = DualPIDCartController(gcfg)
+        ctrl_neg = DualPIDCartController(gcfg)
+        for i in range(15):
+            lp, rp, _ = ctrl_pos.compute_auto_command(
+                detected=True, cx=320 + int(bearing * 8), cy=240, box_height=180,
+                sensors_cm=(220, 200, 150, 150), vx=0.0, v_box_height=0.0,
+                now=20.0 + i * 0.033, distance_m=1.90, bearing_deg=bearing, distance_source="GROUND"
+            )
+            ln, rn, _ = ctrl_neg.compute_auto_command(
+                detected=True, cx=320 - int(bearing * 8), cy=240, box_height=180,
+                sensors_cm=(220, 200, 150, 150), vx=0.0, v_box_height=0.0,
+                now=20.0 + i * 0.033, distance_m=1.90, bearing_deg=-bearing, distance_source="GROUND"
+            )
+        assert lp > rp >= 0, f"Curve +bearing {bearing}: L={lp}, R={rp}"
+        assert rn > ln >= 0, f"Curve -bearing {-bearing}: L={ln}, R={rn}"
+
+    # (c) Closed-loop steering sim: AI 12 Hz, 80 ms latency, UART 25 Hz, ESP32 slew (accel=6, decel=10 @ 100 Hz)
+    sim_cfg = CartConfig(camera_hfov_deg=53.5)
+    sim_ctrl = DualPIDCartController(sim_cfg)
+    target_bearing_deg = math.degrees(math.atan(0.4 / 1.25))  # ~17.74°
+    heading_deg = 0.0
+    dt_esp = 0.01
+    ai_period = 1.0 / 12.0
+    uart_period = 0.04
+    latency_q: deque = deque()
+    cmd_l, cmd_r = 0.0, 0.0
+    uart_l, uart_r = 0.0, 0.0
+    esp_l, esp_r = 0.0, 0.0
+    last_ai = -1.0
+    last_uart = -1.0
+    prev_err_sign = 1
+    zero_crossings = 0
+    k_yaw_deg_s_per_pwm_diff = 0.14  # ~60°/s at full 440 PWM diff
+
+    def _esp_slew(cur: float, tgt: float) -> float:
+        is_decel = abs(tgt) < abs(cur) or tgt * cur < 0.0
+        step = 10.0 if is_decel else 6.0
+        diff = tgt - cur
+        if abs(diff) <= step:
+            return tgt
+        return cur + step if diff > 0 else cur - step
+
+    for tick in range(300):  # 3.0 s
+        t = tick * dt_esp
+        err_deg = target_bearing_deg - heading_deg
+        if t - last_ai >= ai_period - 1e-9:
+            last_ai = t
+            cx_sim = int(round(320.0 + f * math.tan(math.radians(err_deg))))
+            # Pass measured bearing through 80 ms latency queue
+            latency_q.append((t + 0.08, cx_sim, err_deg))
+        while latency_q and latency_q[0][0] <= t + 1e-9:
+            _, cx_delayed, err_delayed = latency_q.popleft()
+            l_out, r_out, _ = sim_ctrl.compute_auto_command(
+                detected=True, cx=cx_delayed, cy=240, box_height=200,
+                sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0,
+                now=t, distance_m=1.80, bearing_deg=err_delayed, distance_source="GROUND"
+            )
+            cmd_l, cmd_r = float(l_out), float(r_out)
+        if t - last_uart >= uart_period - 1e-9:
+            last_uart = t
+            uart_l, uart_r = cmd_l, cmd_r
+        esp_l = _esp_slew(esp_l, uart_l)
+        esp_r = _esp_slew(esp_r, uart_r)
+        omega_deg_s = (esp_l - esp_r) * k_yaw_deg_s_per_pwm_diff
+        heading_deg += omega_deg_s * dt_esp
+        new_err = target_bearing_deg - heading_deg
+        if abs(new_err) > 0.5:
+            sign = 1 if new_err > 0 else -1
+            if sign != prev_err_sign:
+                zero_crossings += 1
+                prev_err_sign = sign
+
+    final_err = target_bearing_deg - heading_deg
+    assert abs(final_err) <= 3.5, f"Closed-loop steering did not converge: final_err={final_err:.2f}°"
+    assert zero_crossings <= 1, f"Closed-loop steering oscillated: zero_crossings={zero_crossings}"
+
+    # (d) Stepped LOOK search (20° step, 0.35s pause, <=90° total) + VisualYawEstimator synthetic shift
+    lcfg = CartConfig(
+        corner_search_enabled=False,
+        target_lost_timeout_s=1.0,
+        search_step_deg=20.0,
+        search_pause_s=0.35,
+        search_max_deg=90.0,
+    )
+    lctrl = DualPIDCartController(lcfg)
+    lctrl.compute_auto_command(
+        detected=True, cx=600, cy=240, box_height=220,
+        sensors_cm=(200, 200, 150, 150), vx=80.0, v_box_height=0.0,
+        now=500.0, distance_m=1.40, bearing_deg=20.0, distance_source="GROUND"
+    )
+    saw_pause = False
+    max_look_deg = 0.0
+    stopped_ok = False
+    for i in range(180):
+        t = 501.05 + i * 0.05
+        dy = 2.0 if lctrl._nav_state == "LOOK_TURN" else 0.0
+        l_lk, r_lk, m_lk = lctrl.compute_auto_command(
+            detected=False, cx=600, cy=240, box_height=0,
+            sensors_cm=(200, 200, 150, 150), now=t,
+            visual_yaw_deg=dy, visual_yaw_response=0.6
+        )
+        max_look_deg = max(max_look_deg, m_lk["look_total_deg"])
+        if m_lk["nav_state"] == "LOOK_PAUSE":
+            saw_pause = True
+        if m_lk["nav_state"] == "DONE":
+            # Allow soft-stop slew ramp to settle down to 0
+            for j in range(1, 8):
+                l_lk, r_lk, m_lk = lctrl.compute_auto_command(
+                    detected=False, cx=600, cy=240, box_height=0,
+                    sensors_cm=(200, 200, 150, 150), now=t + j * 0.05
+                )
+            stopped_ok = (l_lk == 0 and r_lk == 0 and lctrl.status_reason == "TARGET_LOST")
+            break
+    assert saw_pause, "Expected at least one LOOK_PAUSE between 20° steps"
+    assert max_look_deg <= 92.0, f"LOOK search exceeded 90° budget: {max_look_deg}°"
+    assert stopped_ok, "LOOK search did not stop cleanly with TARGET_LOST and L=0, R=0"
+
+    # VisualYawEstimator synthetic horizontal shift (-16 px on 640x480 -> -4 px on 160x120)
+    rng = np.random.default_rng(42)
+    base_gray = rng.integers(0, 255, size=(480, 640), dtype=np.uint8)
+    base_gray = cv2.GaussianBlur(base_gray, (7, 7), 1.5)
+    base_bgr = cv2.cvtColor(base_gray, cv2.COLOR_GRAY2BGR)
+    shifted_bgr = np.roll(base_bgr, -16, axis=1)
+    est = VisualYawEstimator(160, 120)
+    est.update(base_bgr, hfov_deg=53.5)
+    measured_deg, resp = est.update(shifted_bgr, hfov_deg=53.5)
+    f_160 = compute_camera_focal_px(160, 53.5)
+    expected_deg = -math.degrees(math.atan(-4.0 / f_160))
+    assert resp > 0.3 and measured_deg > 0.0, f"Bad phaseCorrelate response: deg={measured_deg}, resp={resp}"
+    assert abs(measured_deg - expected_deg) / expected_deg <= 0.15, (
+        f"VisualYawEstimator error >15%: got {measured_deg:.3f}°, expected {expected_deg:.3f}°"
+    )
+    print(
+        f"[PASS] 9/9 follow-v2 geometry, curve steering, closed-loop ({final_err:+.2f}°, {zero_crossings}x), "
+        f"LOOK ({max_look_deg:.0f}°), VisualYaw ({measured_deg:.2f}° vs {expected_deg:.2f}°)."
+    )
+
+
 if __name__ == "__main__":
     test_1_dual_pid_fused_us_and_360_safety()
     test_2_corridor_pass_corner_and_search_pivot()
@@ -637,4 +835,5 @@ if __name__ == "__main__":
     test_6_31_settings_persistence_and_reset()
     test_7_manual_360_clamp_bypass_and_motor_calibration()
     test_8_flask_web_ui_pwa_and_all_api_endpoints()
-    print("\nALL 8 TEST SUITES PASSED SUCCESSFULLY!")
+    test_9_follow_v2_geometry_steering_and_look_search()
+    print("\nALL 9 TEST SUITES PASSED SUCCESSFULLY!")

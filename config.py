@@ -166,8 +166,6 @@ class CartConfig:
         "search_pause_s": (0.10, 1.50),
         "search_max_deg": (20.0, 180.0),
         "search_turn_rate_deg_s": (10.0, 120.0),
-        "search_pivot_max_s": (1.0, 8.0),
-        "search_pivot_pwm": (45, 255),
         # Group 3: Motors, Speed, Distance & Camera
         "camera_height_m": (0.05, 1.50),
         "camera_pitch_deg": (-30.0, 40.0),
