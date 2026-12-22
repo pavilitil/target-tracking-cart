@@ -50,7 +50,8 @@ class DetectionResult:
     bbox: Tuple[int, int, int, int] = (0, 0, 0, 0)  # (x1, y1, x2, y2)
     confidence: float = 0.0
     distance_m: float = 0.0
-    distance_source: str = "NONE"  # "US+GROUND" | "US" | "GROUND" | "BBOX_FULL" | "WIDTH" | "NONE"
+    # "US+GROUND" | "US" | "GROUND" | "BBOX_FULL" | "WIDTH" | "HOLD" | "UNKNOWN" | "NONE"
+    distance_source: str = "NONE"
     distance_confidence: float = 0.0  # 0.0..1.0 reliability of current distance estimate
     bearing_deg: float = 0.0       # Horizontal angle from camera optical axis (+ = right)
     v_distance_mps: float = 0.0    # Distance velocity (m/s) from alpha-beta filter
@@ -65,6 +66,12 @@ class DetectionResult:
     operator_id: str = ""
     operator_name: str = ""
     operator_thumb: str = ""
+
+
+SHOULDER_WIDTH_M = 0.45
+SIDE_EDGE_PX = 4            # A box closer than this to a side edge counts as cut off
+DIST_JUMP_M = 0.50          # A distance this far from the prediction needs confirmation
+DIST_HOLD_MAX_S = 1.0       # How long the last trusted distance may replace a missing one
 
 
 def compute_camera_focal_px(width_px: int, hfov_deg: float) -> float:
@@ -85,15 +92,21 @@ def estimate_distance(
     cfg: CartConfig = CONFIG,
     us_history: Optional[List[int]] = None,
     sensor_bypass: bool = False,
+    last_trusted_m: Optional[float] = None,
+    width_scale: float = 1.0,
 ) -> Tuple[float, str, float]:
     """
     Geometric distance estimator returning (distance_m, source, confidence).
     Priority:
       1. US + GROUND weighted average (0.60 * US + 0.40 * GROUND) when both valid
-      2. US (|bearing| <= 10°, median of last 3 samples in 20..300 cm, agrees with cam ±0.6 m)
+      2. US (|bearing| <= 10°, median of the last samples in 20..300 cm) when it agrees with the
+         camera: ±0.6 m from GROUND/BBOX_FULL, or not farther than WIDTH + 0.35 m. An HC-SR04 that
+         lost its echo reads far, so a far reading alone never overrules the picture.
       3. GROUND plane from bottom edge (y2 < H - 6, elevation depression > 2°)
       4. BBOX_FULL (only when both top and bottom edges are inside the frame)
-      5. WIDTH fallback (low confidence)
+      5. WIDTH fallback (low confidence), corrected by `width_scale`
+      6. HOLD: the box is cut by a side edge, so its width says nothing -> last trusted distance;
+         UNKNOWN when there is none
     """
     x1, y1, x2, y2 = bbox
     w = int(cfg.frame_width)
@@ -119,8 +132,11 @@ def estimate_distance(
     if y1 > 6 and y2 < (h - 6) and bh >= 20.0:
         d_full = max(0.30, min(12.0, (focal * person_h) / bh))
 
-    # 3. Shoulder-width fallback
-    d_width = max(0.30, min(12.0, (focal * 0.45) / bw))
+    # 3. Shoulder-width fallback. A box cut by one side edge looks narrow, i.e. falsely far; a box
+    # that fills the whole frame width is simply very close.
+    d_width: Optional[float] = None
+    if (x1 > SIDE_EDGE_PX) == (x2 < (w - 1 - SIDE_EDGE_PX)):
+        d_width = max(0.30, min(12.0, (focal * SHOULDER_WIDTH_M) / bw * float(width_scale)))
 
     # 4. Ultrasonic median (rejects wall behind legs if |US - cam| > 0.6 m)
     d_us: Optional[float] = None
@@ -135,7 +151,12 @@ def estimate_distance(
             us_med_cm = samples_sorted[len(samples_sorted) // 2]
             cand_us = us_med_cm / 100.0
             d_cam_ref = d_ground if d_ground is not None else d_full
-            if d_cam_ref is None or abs(cand_us - d_cam_ref) <= 0.60:
+            if d_cam_ref is not None:
+                us_ok = abs(cand_us - d_cam_ref) <= 0.60
+            else:
+                d_near_ref = d_width if d_width is not None else last_trusted_m
+                us_ok = d_near_ref is not None and cand_us <= d_near_ref + 0.35
+            if us_ok:
                 d_us = cand_us
 
     if d_us is not None and d_ground is not None:
@@ -146,7 +167,11 @@ def estimate_distance(
         return round(d_ground, 3), "GROUND", 0.80
     if d_full is not None:
         return round(d_full, 3), "BBOX_FULL", 0.70
-    return round(d_width, 3), "WIDTH", 0.35
+    if d_width is not None:
+        return round(d_width, 3), "WIDTH", 0.35
+    if last_trusted_m is not None:
+        return round(float(last_trusted_m), 3), "HOLD", 0.20
+    return 0.0, "UNKNOWN", 0.0
 
 
 def read_cpu_temperature_c() -> float:
@@ -568,6 +593,11 @@ class CameraStream:
         self._init_hardware()
 
     def _init_hardware(self) -> None:
+        # Tests must not take the camera away from a running robot-cart.service
+        if os.environ.get("CART_FORCE_DEMO_CAMERA") == "1":
+            self.source_type = "DEMO_SIMULATOR"
+            return
+
         # Try Picamera2 (OV5647 CSI)
         try:
             from picamera2 import Picamera2
@@ -815,7 +845,12 @@ class PersonTracker:
             beta=0.18,
             max_velocity=4.0,
         )
-        self._us_history: deque = deque(maxlen=3)
+        self._us_history: deque = deque(maxlen=5)   # One entry per <STAT> (20 Hz)
+        self._us_last_seq: Optional[int] = None
+        self._dist_trusted_m: Optional[float] = None
+        self._dist_trusted_time: float = 0.0
+        self._dist_jump_count: int = 0
+        self._width_scale: float = 1.0
         self._last_distance_source: str = "NONE"
         self._last_distance_conf: float = 0.0
         self._last_bearing_deg: float = 0.0
@@ -961,7 +996,7 @@ class PersonTracker:
         with self._lock:
             self.cx_filter.reset()
             self.bh_filter.reset()
-            self.dist_filter.reset()
+            self._reset_distance_locked()
             self._us_history.clear()
             self._last_distance_source = "NONE"
             self._last_distance_conf = 0.0
@@ -972,6 +1007,66 @@ class PersonTracker:
             self._locked_bw = None
             self._last_seen_time = None
             self._raw_visible = False
+
+    def _reset_distance_locked(self) -> None:
+        self.dist_filter.reset()
+        self._dist_trusted_m = None
+        self._dist_jump_count = 0
+        self._width_scale = 1.0
+
+    def _update_distance_locked(
+        self,
+        bbox: Tuple[int, int, int, int],
+        d1_front_cm: Optional[int],
+        bearing_rad: float,
+        focal: float,
+        sensor_bypass: bool,
+        now: float,
+    ) -> None:
+        """Runs the estimator, rejects single jumps and feeds the distance filter."""
+        trusted = self._dist_trusted_m
+        if trusted is not None and (now - self._dist_trusted_time) > DIST_HOLD_MAX_S:
+            trusted = None
+        raw_m, src, conf = estimate_distance(
+            bbox,
+            d1_front_cm=d1_front_cm,
+            bearing_rad=bearing_rad,
+            cfg=self.cfg,
+            us_history=list(self._us_history),
+            sensor_bypass=sensor_bypass,
+            last_trusted_m=trusted,
+            width_scale=self._width_scale,
+        )
+        self._last_distance_source = src
+        self._last_distance_conf = conf
+        if src == "UNKNOWN":
+            return
+        if src == "HOLD":
+            self.dist_filter.update(raw_m, now)
+            return
+
+        pred_m, _ = self.dist_filter.predict(
+            now, decay_tau=self.cfg.occlusion_decay_tau_s, max_horizon=self.cfg.track_predict_horizon_s
+        )
+        if pred_m is not None and abs(raw_m - pred_m) > DIST_JUMP_M:
+            # Closer needs 2 results in a row, farther (the cart would speed up) needs 3
+            self._dist_jump_count += 1
+            if self._dist_jump_count < (3 if raw_m > pred_m else 2):
+                return
+            self.dist_filter.reset()
+        self._dist_jump_count = 0
+        self.dist_filter.update(raw_m, now)
+        self._dist_trusted_m = raw_m
+        self._dist_trusted_time = now
+
+        # While ultrasound and width are both available, learn how far off the width is for this
+        # person and camera tilt, so that losing the ultrasound does not shift the distance.
+        x1, _y1, x2, _y2 = bbox
+        cut = x1 <= SIDE_EDGE_PX or x2 >= int(self.cfg.frame_width) - 1 - SIDE_EDGE_PX
+        if src in ("US", "US+GROUND", "GROUND") and not cut:
+            width_m = (focal * SHOULDER_WIDTH_M) / max(1.0, float(x2 - x1))
+            ratio = max(0.65, min(1.10, raw_m / max(0.10, width_m)))
+            self._width_scale += 0.10 * (ratio - self._width_scale)
 
     def get_last_raw_bbox(self) -> Optional[Tuple[int, int, int, int]]:
         with self._lock:
@@ -1214,9 +1309,14 @@ class PersonTracker:
         def _evaluate_candidate(cand_box: Tuple[int, int, int, int], c_val: float):
             bx = (cand_box[0] + cand_box[2]) * 0.5
             by = (cand_box[1] + cand_box[3]) * 0.5
+            on_track = False
             if locked_cx is not None and locked_cy is not None:
                 dist_penalty = math.hypot(bx - locked_cx, by - locked_cy) / float(w)
                 score = c_val - 0.75 * dist_penalty
+                # Between two results (~85 ms) the tracked person cannot jump across the frame, while
+                # clothes colour is a weak cue: a somewhat lower similarity is enough on the old spot.
+                on_track = dist_penalty <= 0.12
+                score += 0.60 * max(0.0, 1.0 - dist_penalty / 0.25)
             else:
                 score = c_val * ((cand_box[3] - cand_box[1]) / float(h))
 
@@ -1225,17 +1325,18 @@ class PersonTracker:
             matched_op = None
 
             need_hist = (target_pair is not None) or has_registered_ops
+            accept_sim = min_sim * 0.7 if on_track else min_sim
             if need_hist and not scan_active:
                 cand_pair = extract_dual_zone_hist(frame, cand_box)
                 if cand_pair is not None:
                     if target_pair is not None:
                         sim = compare_dual_zone_pair(target_pair, cand_pair)
-                        if sim < min_sim:
+                        if sim < accept_sim:
                             return None
                         score = score * 0.45 + sim * 0.65
                     if has_registered_ops:
                         op_info, op_sim = self.operator_db.match_candidate(cand_pair)
-                        if op_info is not None and op_sim >= min_sim:
+                        if op_info is not None and op_sim >= accept_sim:
                             matched_op = op_info
                             if target_pair is None:
                                 sim = op_sim
@@ -1351,7 +1452,7 @@ class PersonTracker:
                 ):
                     self.cx_filter.reset()
                     self.bh_filter.reset()
-                    self.dist_filter.reset()
+                    self._reset_distance_locked()
                     self._locked_cy = None
                     self._locked_bw = None
 
@@ -1360,17 +1461,9 @@ class PersonTracker:
 
                 focal = compute_camera_focal_px(frame_w, float(getattr(self.cfg, "camera_hfov_deg", 53.5)))
                 bearing_rad = compute_bearing_rad(filt_cx, frame_w, focal)
-                dist_raw_m, dist_src, dist_conf = estimate_distance(
-                    raw_bbox,
-                    d1_front_cm=d1_front_cm,
-                    bearing_rad=bearing_rad,
-                    cfg=self.cfg,
-                    us_history=list(self._us_history),
-                    sensor_bypass=sensor_bypass,
+                self._update_distance_locked(
+                    raw_bbox, d1_front_cm, bearing_rad, focal, sensor_bypass, sample_time
                 )
-                self.dist_filter.update(dist_raw_m, sample_time)
-                self._last_distance_source = dist_src
-                self._last_distance_conf = dist_conf
                 self._last_bearing_deg = round(math.degrees(bearing_rad), 2)
 
                 alpha_aux = 0.65
@@ -1609,7 +1702,7 @@ class PersonTracker:
 
             self.cx_filter.reset()
             self.bh_filter.reset()
-            self.dist_filter.reset()
+            self._reset_distance_locked()
             self._last_distance_source = "NONE"
             self._last_distance_conf = 0.0
             self._last_bearing_deg = 0.0
@@ -1638,7 +1731,9 @@ class PersonTracker:
         now: Optional[float] = None,
         d1_front_cm: Optional[int] = None,
         sensor_bypass: bool = False,
+        us_seq: Optional[int] = None,
     ) -> DetectionResult:
+        """`us_seq` is the <STAT> counter: a reading is stored once, not on every camera frame."""
         if now is None:
             now = time.monotonic()
         h, w = frame.shape[:2]
@@ -1649,7 +1744,8 @@ class PersonTracker:
             self._latest_frame_time = now
             self._latest_d1_front_cm = d1_front_cm
             self._latest_sensor_bypass = bool(sensor_bypass)
-            if d1_front_cm is not None:
+            if d1_front_cm is not None and (us_seq is None or us_seq != self._us_last_seq):
+                self._us_last_seq = us_seq
                 self._us_history.append(int(d1_front_cm))
             self._submitted_seq += 1
             target_seq = self._submitted_seq

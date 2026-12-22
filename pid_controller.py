@@ -163,9 +163,27 @@ class DualPIDCartController:
         self._look_step_accum_deg: float = 0.0
         self._look_total_accum_deg: float = 0.0
         self._prev_search_time: Optional[float] = None
+        self._look_turn_time_s: float = 0.0   # Turning time of the whole search
+        self._look_step_time_s: float = 0.0   # Turning time of the current step
+
+        # In-place pivot: one burst metered by the measured yaw, then a pause for a fresh frame
+        self._pivot_state: str = "NONE"       # "NONE" | "TURN" | "SETTLE"
+        self._pivot_dir: int = 0
+        self._pivot_goal_deg: float = 0.0
+        self._pivot_yaw_deg: float = 0.0
+        self._pivot_rate_deg_s: float = 0.0
+        self._pivot_start: float = 0.0
+        self._pivot_prev_time: float = 0.0
+        self._pivot_fails: int = 0            # Bursts in a row that did not move the cart
+        self._drive_since: Optional[float] = None
+        self._drive_boost: float = 0.0
 
     def is_look_search_active(self) -> bool:
         return self._nav_state in ("LOOK_TURN", "LOOK_PAUSE")
+
+    def needs_visual_yaw(self) -> bool:
+        """True while the camera has to measure how far the cart itself has turned."""
+        return self.is_look_search_active() or self._pivot_state == "TURN"
 
     def reset(self) -> None:
         self.steering_pid.reset()
@@ -187,6 +205,12 @@ class DualPIDCartController:
         self._look_step_accum_deg = 0.0
         self._look_total_accum_deg = 0.0
         self._prev_search_time = None
+        self._look_turn_time_s = 0.0
+        self._look_step_time_s = 0.0
+        self._pivot_state = "NONE"
+        self._pivot_fails = 0
+        self._drive_since = None
+        self._drive_boost = 0.0
         self.status_reason = "STOPPED"
 
     def sync_from_config(self) -> None:
@@ -223,6 +247,90 @@ class DualPIDCartController:
             return target
         return current + step if diff > 0 else current - step
 
+    def _begin_look_turn(self, now: float) -> None:
+        self._nav_state = "LOOK_TURN"
+        self._nav_phase_start = now
+        self._look_step_accum_deg = 0.0
+        self._look_step_time_s = 0.0
+
+    def _forward_boost(self, now: float, dt: float) -> float:
+        """
+        Extra PWM while the cart is told to drive but the distance does not shrink: a loaded cart
+        that needs more than drive_min_pwm to break away, or an operator walking faster.
+        """
+        if self._drive_since is None:
+            self._drive_since = now
+            self._drive_boost = 0.0
+        if self._filtered_dist_rate < -0.05:
+            self._drive_boost = max(0.0, self._drive_boost - 150.0 * dt)
+        elif (now - self._drive_since) >= 0.5:
+            self._drive_boost = min(120.0, self._drive_boost + 120.0 * dt)
+        return self._drive_boost
+
+    def _pivot_command(
+        self,
+        e_pred_deg: float,
+        now: float,
+        yaw_deg: Optional[float],
+        yaw_response: float,
+    ) -> float:
+        """
+        In-place turn towards the target. The camera bearing is ~0.15 s old, so steering by it at
+        full power swings past the target and back. One burst is therefore metered by the yaw that
+        the camera measures frame to frame, and the bearing is looked at again after a standstill.
+        """
+        if self._pivot_state == "SETTLE":
+            stuck = self._pivot_fails >= 2
+            if (now - self._pivot_start) < (3.0 if stuck else float(self.cfg.pivot_settle_s)):
+                self.status_reason = "PIVOT_STALLED" if stuck else "PIVOT_SETTLE"
+                return 0.0
+            self._pivot_state = "NONE"
+
+        if self._pivot_state == "NONE":
+            if abs(e_pred_deg) <= float(self.cfg.pivot_threshold_deg):
+                return 0.0
+            self._pivot_state = "TURN"
+            self._pivot_dir = 1 if e_pred_deg > 0.0 else -1
+            self._pivot_goal_deg = abs(e_pred_deg)
+            self._pivot_yaw_deg = 0.0
+            self._pivot_rate_deg_s = 0.0
+            self._pivot_start = now
+            self._pivot_prev_time = now
+
+        elapsed = now - self._pivot_start
+        dt = max(0.0, min(0.25, now - self._pivot_prev_time))
+        self._pivot_prev_time = now
+        if dt > 0.0:
+            if yaw_deg is not None and yaw_response >= 0.12:
+                step_deg = max(0.0, self._pivot_dir * float(yaw_deg))
+            else:  # Blurred or empty picture: fall back to the typical turn rate after the ramp-up
+                step_deg = float(self.cfg.search_turn_rate_deg_s) * dt if elapsed > 0.30 else 0.0
+            self._pivot_yaw_deg += step_deg
+            self._pivot_rate_deg_s += 0.5 * (step_deg / dt - self._pivot_rate_deg_s)
+
+        coast_deg = self._pivot_rate_deg_s * float(self.cfg.pivot_stop_lead_s)
+        if (
+            self._pivot_yaw_deg + coast_deg >= self._pivot_goal_deg
+            or elapsed >= float(self.cfg.pivot_max_s)
+        ):
+            # Wheels that cannot turn the cart get long breaks, so the motors and L298N do not cook
+            self._pivot_fails = self._pivot_fails + 1 if self._pivot_yaw_deg < 3.0 else 0
+            self._pivot_state = "SETTLE"
+            self._pivot_start = now
+            self._smooth_angular = 0.0  # The ESP32 ramp is enough to stop gently
+            self.status_reason = "PIVOT_SETTLE"
+            return 0.0
+
+        turn_min = float(self.cfg.turn_min_pwm)
+        turn_max = max(turn_min, float(self.cfg.turn_max_pwm))
+        mag = turn_min + float(self.cfg.steer_kp_deg) * max(
+            0.0, self._pivot_goal_deg - float(self.cfg.pivot_threshold_deg)
+        )
+        if getattr(self.cfg, "ai_full_power_mode", False) or (elapsed > 0.6 and self._pivot_yaw_deg < 2.0):
+            mag = turn_max  # Not turning at the calibrated threshold (load, carpet): give everything
+        self.status_reason = "PIVOT_TO_TARGET"
+        return math.copysign(min(turn_max, mag), self._pivot_dir)
+
     def compute_auto_command(
         self,
         detected: bool,
@@ -241,6 +349,7 @@ class DualPIDCartController:
         bearing_deg: Optional[float] = None,
         visual_yaw_deg: Optional[float] = None,
         visual_yaw_response: float = 0.0,
+        box_width: int = 0,
     ) -> Tuple[int, int, Dict[str, Any]]:
         """
         Calculates (left_pwm, right_pwm, debug_metrics) in AUTO AI mode.
@@ -266,18 +375,28 @@ class DualPIDCartController:
         if detected and (box_height > 20 or fused_dist_m > 0.0):
             self._last_seen_time = now
             self._occlusion_active = False
+            if self._nav_state == "LOOK_TURN":
+                # Found while the cart was still spinning: stop and look again before turning
+                self._smooth_angular = 0.0
+                self._pivot_state = "SETTLE"
+                self._pivot_start = now
             self._nav_state = "NONE"
             self._look_step_accum_deg = 0.0
             self._look_total_accum_deg = 0.0
+            self._look_turn_time_s = 0.0
             self._prev_search_time = None
 
-            # Record exit-side hint strictly when target exits near edge AND moves outward
+            # Remember the side the target leaves on: its box touches that edge AND moves outward.
+            # (Waiting for the box centre to reach the edge misses anyone who walks off quickly.)
             offset_x = cx - frame_center_x
             vx_val = float(vx) if vx is not None else 0.0
-            if cx <= 60 and vx_val < -20.0:
+            half_box = 0.5 * float(max(0, box_width))
+            if (cx <= 60 or cx - half_box <= 6) and vx_val < -20.0:
                 self._last_exit_dir = -1
                 self._center_stable_since = None
-            elif cx >= (self.cfg.frame_width - 60) and vx_val > 20.0:
+            elif (
+                cx >= (self.cfg.frame_width - 60) or cx + half_box >= self.cfg.frame_width - 6
+            ) and vx_val > 20.0:
                 self._last_exit_dir = 1
                 self._center_stable_since = None
             elif abs(offset_x) <= 100:
@@ -301,7 +420,11 @@ class DualPIDCartController:
             raw_angular = 0.0
 
             # Distance: meter-based proportional-derivative controller with deadband & deadzone linearization
-            if distance_m is not None and distance_m > 0.0:
+            dist_unknown = distance_source == "UNKNOWN"
+            if dist_unknown:
+                eff_dist_m = float(self.cfg.follow_distance_m)  # Turn towards the target, do not drive
+                used_source = "UNKNOWN"
+            elif distance_m is not None and distance_m > 0.0:
                 eff_dist_m = float(distance_m)
                 used_source = distance_source if distance_source else "CAMERA"
             else:
@@ -372,7 +495,7 @@ class DualPIDCartController:
                 self._in_hold_band = False
                 eff_err = err_m - half_band
                 max_pwm = float(self.cfg.speed_max_forward_pwm)
-                if getattr(self.cfg, "ai_full_power_mode", True):
+                if getattr(self.cfg, "ai_full_power_mode", False):
                     # 4WD full-power AI drive: eliminates weak start/stop stutter on heavy chassis
                     raw_linear = max_pwm
                     self.speed_pid.last_p = round(eff_err, 3)
@@ -389,13 +512,16 @@ class DualPIDCartController:
                     self.speed_pid.last_i = 0.0
                     self.speed_pid.last_d = round(float(self.cfg.kd_lin) * self._filtered_dist_rate, 3)
                     self.speed_pid.last_output = round(v_norm, 3)
-                    if v_norm > 0.0:
-                        min_pwm = float(self.cfg.min_effective_pwm)
+                    if v_norm > 0.0 or eff_err > 0.10:
+                        min_pwm = min(max_pwm, float(self.cfg.drive_min_pwm))
                         raw_linear = min_pwm + (max_pwm - min_pwm) * v_norm
+                        raw_linear = min(max_pwm, raw_linear + self._forward_boost(now, dt_dist))
                         self.status_reason = (
                             f"FOLLOWING ({used_source})" if used_source != "CAMERA" else "FOLLOWING_FORWARD"
                         )
                     else:
+                        # Closing in fast right before the band: roll out and wait in the wide band
+                        self._in_hold_band = True
                         raw_linear = 0.0
                         self.status_reason = "HOLDING_DISTANCE"
             else:
@@ -417,9 +543,15 @@ class DualPIDCartController:
                     raw_linear = 0.0
                     self.status_reason = "TOO_CLOSE_HOLD"
 
+            if raw_linear <= 0.0:
+                self._drive_since = None
+                self._drive_boost = 0.0
+            if dist_unknown:
+                self.status_reason = "DISTANCE_UNKNOWN_HOLD"
+
             # Proportional bearing steering:
             # - While moving (raw_linear > 0): curve mix capped at ±k_curve * linear so inner track never reverses
-            # - While stationary (raw_linear == 0): in-place pivot only when |e_pred| > pivot_threshold_deg
+            # - While stationary (raw_linear == 0): metered pivot when |e_pred| > pivot_threshold_deg
             deadband_deg = float(self.cfg.steer_deadband_deg)
             kp_deg = float(self.cfg.steer_kp_deg)
             if abs(e_pred_deg) <= deadband_deg:
@@ -429,8 +561,10 @@ class DualPIDCartController:
 
             if posture_state == "CROUCHED" or self.status_reason == "TTC_LOOMING_BRAKE":
                 raw_angular = 0.0
+                self._pivot_state = "NONE"
             elif raw_linear > 0.0:
-                if getattr(self.cfg, "ai_full_power_mode", True):
+                self._pivot_state = "NONE"
+                if getattr(self.cfg, "ai_full_power_mode", False):
                     # Outer track stays at 100% (raw_linear), inner track slows down proportionally
                     # from 100% toward 0 without reversing (W+A / W+D feel for 4WD skid-steer)
                     max_delta = float(self.cfg.k_curve) * raw_linear
@@ -443,21 +577,11 @@ class DualPIDCartController:
                 else:
                     max_curve_ang = float(self.cfg.k_curve) * raw_linear
                     raw_angular = max(-max_curve_ang, min(max_curve_ang, kp_deg * e_eff_deg))
-            elif raw_linear == 0.0 and abs(e_pred_deg) > float(self.cfg.pivot_threshold_deg):
-                turn_min = float(self.cfg.turn_min_pwm)
-                turn_max = max(turn_min, float(self.cfg.turn_max_pwm))
-                if getattr(self.cfg, "ai_full_power_mode", True):
-                    mag = turn_max
-                    # Slight 4WD forward-assist when front is clear so skid-steer breaks friction cleanly
-                    if (sensor_bypass or d1_front > (self.cfg.obstacle_stop_cm + 25)) and err_m > -0.15:
-                        raw_linear = 35.0
-                else:
-                    mag = turn_min + kp_deg * max(0.0, abs(e_pred_deg) - deadband_deg)
-                    mag = max(turn_min, min(turn_max, mag))
-                raw_angular = math.copysign(mag, e_pred_deg)
-                self.status_reason = "PIVOT_TO_TARGET"
+            elif raw_linear == 0.0:
+                raw_angular = self._pivot_command(e_pred_deg, now, visual_yaw_deg, visual_yaw_response)
             else:
                 raw_angular = 0.0
+                self._pivot_state = "NONE"
 
             self.steering_pid.last_p = round(kp_deg * e_eff_deg, 1)
             self.steering_pid.last_i = 0.0
@@ -467,6 +591,9 @@ class DualPIDCartController:
             self._hold_linear = raw_linear
             self._hold_angular = raw_angular
         else:
+            self._pivot_state = "NONE"
+            self._drive_since = None
+            self._drive_boost = 0.0
             lost_elapsed = (
                 (now - self._last_seen_time)
                 if self._last_seen_time is not None
@@ -494,6 +621,7 @@ class DualPIDCartController:
                 if self._nav_state == "NONE":
                     self._look_step_accum_deg = 0.0
                     self._look_total_accum_deg = 0.0
+                    self._look_turn_time_s = 0.0
                     if (
                         self.cfg.corner_search_enabled
                         and (not sensor_bypass)
@@ -503,8 +631,7 @@ class DualPIDCartController:
                         self._nav_state = "PASS_CORNER"
                         self._nav_phase_start = now
                     else:
-                        self._nav_state = "LOOK_TURN"
-                        self._nav_phase_start = now
+                        self._begin_look_turn(now)
 
                 if self._nav_state == "PASS_CORNER":
                     pass_elapsed = now - self._nav_phase_start
@@ -515,8 +642,7 @@ class DualPIDCartController:
                         or pass_elapsed >= self.cfg.corner_pass_max_s
                         or front_blocked
                     ):
-                        self._nav_state = "LOOK_TURN"
-                        self._nav_phase_start = now
+                        self._begin_look_turn(now)
                     else:
                         raw_linear = float(self.cfg.corner_pass_pwm)
                         raw_angular = (-turn_dir * 16.0) if side_cm < self.cfg.corner_wall_cm else 0.0
@@ -528,14 +654,27 @@ class DualPIDCartController:
                         raw_angular = 0.0
                         self.status_reason = f"SEARCH_LOOK_BLOCKED_SIDE ({min(d3_left, d4_right)}cm)"
                     else:
-                        if visual_yaw_deg is not None and visual_yaw_response >= 0.12:
+                        yaw_measured = visual_yaw_deg is not None and visual_yaw_response >= 0.12
+                        if yaw_measured:
                             dyaw = abs(float(visual_yaw_deg))
                         else:
                             dyaw = dt_s * float(self.cfg.search_turn_rate_deg_s)
                         self._look_step_accum_deg += dyaw
                         self._look_total_accum_deg += dyaw
+                        self._look_turn_time_s += dt_s
+                        self._look_step_time_s += dt_s
+                        # Wheels get full PWM but the picture stands still: do not grind the motors
+                        stalled = (
+                            yaw_measured
+                            and self._look_step_time_s >= 1.0
+                            and self._look_step_accum_deg < 3.0
+                        )
 
-                        if self._look_total_accum_deg >= float(self.cfg.search_max_deg):
+                        if (
+                            self._look_total_accum_deg >= float(self.cfg.search_max_deg)
+                            or self._look_turn_time_s >= float(self.cfg.search_turn_budget_s)
+                            or stalled
+                        ):
                             self._nav_state = "DONE"
                             self._last_exit_dir = 0
                             raw_linear = 0.0
@@ -543,22 +682,24 @@ class DualPIDCartController:
                             self.status_reason = "TARGET_LOST"
                         elif self._look_step_accum_deg >= float(self.cfg.search_step_deg):
                             self._look_step_accum_deg = 0.0
+                            self._smooth_angular = 0.0
                             self._nav_state = "LOOK_PAUSE"
                             self._nav_phase_start = now
                             raw_linear = 0.0
                             raw_angular = 0.0
                             self.status_reason = f"SEARCH_LOOK_PAUSE_{dir_label} ({self._look_total_accum_deg:.0f}°)"
                         else:
-                            turn_pwm = float(self.cfg.turn_max_pwm) if getattr(self.cfg, "ai_full_power_mode", True) else min(float(self.cfg.turn_min_pwm), float(self.cfg.turn_max_pwm))
+                            turn_pwm = max(float(self.cfg.turn_min_pwm), float(self.cfg.turn_max_pwm))
                             raw_linear = 0.0
                             raw_angular = float(turn_dir * turn_pwm)
                             self.status_reason = f"SEARCH_LOOK_{dir_label} ({self._look_total_accum_deg:.0f}°)"
                 elif self._nav_state == "LOOK_PAUSE":
+                    if visual_yaw_deg is not None and visual_yaw_response >= 0.12:
+                        self._look_total_accum_deg += abs(float(visual_yaw_deg))  # Coasting counts too
                     raw_linear = 0.0
                     raw_angular = 0.0
                     if (now - self._nav_phase_start) >= float(self.cfg.search_pause_s):
-                        self._nav_state = "LOOK_TURN"
-                        self._nav_phase_start = now
+                        self._begin_look_turn(now)
                         self.status_reason = f"SEARCH_LOOK_{dir_label} ({self._look_total_accum_deg:.0f}°)"
                     else:
                         self.status_reason = f"SEARCH_LOOK_PAUSE_{dir_label} ({self._look_total_accum_deg:.0f}°)"
