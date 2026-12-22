@@ -324,7 +324,7 @@ class DualPIDCartController:
             dist_err_m = err_m
             error_h = err_m * 100.0  # Telemetry compat (cm error)
             half_band = float(self.cfg.follow_band_m) * 0.5
-            hyst = 0.04 if self._in_hold_band else 0.0
+            hyst = 0.10 if self._in_hold_band else 0.0
 
             # Compute smoothed distance rate (m/s)
             if self._prev_dist_time is None:
@@ -371,22 +371,33 @@ class DualPIDCartController:
             elif err_m > 0.0:
                 self._in_hold_band = False
                 eff_err = err_m - half_band
-                v_norm = float(self.cfg.kp_lin) * eff_err + float(self.cfg.kd_lin) * self._filtered_dist_rate
-                v_norm = max(0.0, min(1.0, v_norm))
-                self.speed_pid.last_p = round(float(self.cfg.kp_lin) * eff_err, 3)
-                self.speed_pid.last_i = 0.0
-                self.speed_pid.last_d = round(float(self.cfg.kd_lin) * self._filtered_dist_rate, 3)
-                self.speed_pid.last_output = round(v_norm, 3)
-                if v_norm > 0.0:
-                    min_pwm = float(self.cfg.min_effective_pwm)
-                    max_pwm = float(self.cfg.speed_max_forward_pwm)
-                    raw_linear = min_pwm + (max_pwm - min_pwm) * v_norm
+                max_pwm = float(self.cfg.speed_max_forward_pwm)
+                if getattr(self.cfg, "ai_full_power_mode", True):
+                    # 4WD full-power AI drive: eliminates weak start/stop stutter on heavy chassis
+                    raw_linear = max_pwm
+                    self.speed_pid.last_p = round(eff_err, 3)
+                    self.speed_pid.last_i = 0.0
+                    self.speed_pid.last_d = round(self._filtered_dist_rate, 3)
+                    self.speed_pid.last_output = 1.0
                     self.status_reason = (
                         f"FOLLOWING ({used_source})" if used_source != "CAMERA" else "FOLLOWING_FORWARD"
                     )
                 else:
-                    raw_linear = 0.0
-                    self.status_reason = "HOLDING_DISTANCE"
+                    v_norm = float(self.cfg.kp_lin) * eff_err + float(self.cfg.kd_lin) * self._filtered_dist_rate
+                    v_norm = max(0.0, min(1.0, v_norm))
+                    self.speed_pid.last_p = round(float(self.cfg.kp_lin) * eff_err, 3)
+                    self.speed_pid.last_i = 0.0
+                    self.speed_pid.last_d = round(float(self.cfg.kd_lin) * self._filtered_dist_rate, 3)
+                    self.speed_pid.last_output = round(v_norm, 3)
+                    if v_norm > 0.0:
+                        min_pwm = float(self.cfg.min_effective_pwm)
+                        raw_linear = min_pwm + (max_pwm - min_pwm) * v_norm
+                        self.status_reason = (
+                            f"FOLLOWING ({used_source})" if used_source != "CAMERA" else "FOLLOWING_FORWARD"
+                        )
+                    else:
+                        raw_linear = 0.0
+                        self.status_reason = "HOLDING_DISTANCE"
             else:
                 # Target closer than follow_distance_m - half_band
                 self._in_hold_band = False
@@ -419,13 +430,30 @@ class DualPIDCartController:
             if posture_state == "CROUCHED" or self.status_reason == "TTC_LOOMING_BRAKE":
                 raw_angular = 0.0
             elif raw_linear > 0.0:
-                max_curve_ang = float(self.cfg.k_curve) * raw_linear
-                raw_angular = max(-max_curve_ang, min(max_curve_ang, kp_deg * e_eff_deg))
+                if getattr(self.cfg, "ai_full_power_mode", True):
+                    # Outer track stays at 100% (raw_linear), inner track slows down proportionally
+                    # from 100% toward 0 without reversing (W+A / W+D feel for 4WD skid-steer)
+                    max_delta = float(self.cfg.k_curve) * raw_linear
+                    delta = min(max_delta, abs(2.0 * kp_deg * e_eff_deg))
+                    if delta > 0.0:
+                        raw_linear = raw_linear - (delta * 0.5)
+                        raw_angular = math.copysign(delta * 0.5, e_eff_deg)
+                    else:
+                        raw_angular = 0.0
+                else:
+                    max_curve_ang = float(self.cfg.k_curve) * raw_linear
+                    raw_angular = max(-max_curve_ang, min(max_curve_ang, kp_deg * e_eff_deg))
             elif raw_linear == 0.0 and abs(e_pred_deg) > float(self.cfg.pivot_threshold_deg):
                 turn_min = float(self.cfg.turn_min_pwm)
                 turn_max = max(turn_min, float(self.cfg.turn_max_pwm))
-                mag = turn_min + kp_deg * max(0.0, abs(e_pred_deg) - deadband_deg)
-                mag = max(turn_min, min(turn_max, mag))
+                if getattr(self.cfg, "ai_full_power_mode", True):
+                    mag = turn_max
+                    # Slight 4WD forward-assist when front is clear so skid-steer breaks friction cleanly
+                    if (sensor_bypass or d1_front > (self.cfg.obstacle_stop_cm + 25)) and err_m > -0.15:
+                        raw_linear = 35.0
+                else:
+                    mag = turn_min + kp_deg * max(0.0, abs(e_pred_deg) - deadband_deg)
+                    mag = max(turn_min, min(turn_max, mag))
                 raw_angular = math.copysign(mag, e_pred_deg)
                 self.status_reason = "PIVOT_TO_TARGET"
             else:
@@ -521,7 +549,7 @@ class DualPIDCartController:
                             raw_angular = 0.0
                             self.status_reason = f"SEARCH_LOOK_PAUSE_{dir_label} ({self._look_total_accum_deg:.0f}°)"
                         else:
-                            turn_pwm = min(float(self.cfg.turn_min_pwm), float(self.cfg.turn_max_pwm))
+                            turn_pwm = float(self.cfg.turn_max_pwm) if getattr(self.cfg, "ai_full_power_mode", True) else min(float(self.cfg.turn_min_pwm), float(self.cfg.turn_max_pwm))
                             raw_linear = 0.0
                             raw_angular = float(turn_dir * turn_pwm)
                             self.status_reason = f"SEARCH_LOOK_{dir_label} ({self._look_total_accum_deg:.0f}°)"

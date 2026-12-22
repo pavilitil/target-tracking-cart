@@ -132,7 +132,7 @@ def test_1_dual_pid_fused_us_and_360_safety():
     )
     assert m_cl["distance_source"] == "CAMERA", f"Far US reading must not override close camera target: {m_cl}"
     assert l_cl <= 0 and r_cl <= 0, f"Cart must not accelerate forward into close person: L={l_cl}, R={r_cl}"
-    # 1i. In-place pivot when stationary & |bearing| > pivot_threshold_deg, plus proportional forward drive
+    # 1i. In-place pivot (100% outer with 4WD assist when full-power mode is on) + proportional mode check
     ctrl_turn = DualPIDCartController(CartConfig())
     for step in range(20):
         l_t, r_t, m_t = ctrl_turn.compute_auto_command(
@@ -140,28 +140,28 @@ def test_1_dual_pid_fused_us_and_360_safety():
             sensors_cm=(130, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
             distance_m=1.25, bearing_deg=20.0, distance_source="GROUND"
         )
-    assert 150 <= l_t <= 220 and r_t == -l_t and ctrl_turn.status_reason == "PIVOT_TO_TARGET", (
-        f"Expected bounded right pivot: L={l_t}, R={r_t}, reason={ctrl_turn.status_reason}, m={m_t}"
+    assert l_t == 255 and r_t < 0 and ctrl_turn.status_reason == "PIVOT_TO_TARGET", (
+        f"Expected 100% 4WD right pivot: L={l_t}, R={r_t}, reason={ctrl_turn.status_reason}, m={m_t}"
     )
 
-    # Curve steering while moving must NOT reverse the inner track
+    # Curve steering while moving must keep outer at 100% (255) and NOT reverse inner track
     ctrl_curve = DualPIDCartController(CartConfig())
-    for step in range(12):
+    for step in range(15):
         l_cv, r_cv, _ = ctrl_curve.compute_auto_command(
             detected=True, cx=520, cy=240, box_height=180,
             sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
             distance_m=1.90, bearing_deg=18.0, distance_source="GROUND"
         )
-    assert l_cv > r_cv and r_cv >= 0, f"Inner track must not reverse while driving: L={l_cv}, R={r_cv}"
+    assert l_cv == 255 and 0 <= r_cv < l_cv, f"Outer must be 255 and inner >= 0: L={l_cv}, R={r_cv}"
 
-    ctrl_mid = DualPIDCartController(CartConfig())
+    ctrl_mid = DualPIDCartController(CartConfig(ai_full_power_mode=False))
     for step in range(10):
         l_m, r_m, _ = ctrl_mid.compute_auto_command(
             detected=True, cx=320, cy=240, box_height=230,
             sensors_cm=(210, 200, 150, 150), vx=0.0, v_box_height=0.0, now=t0 + step * 0.033,
-            distance_m=1.55, v_distance_mps=0.0, distance_source="GROUND"
+            distance_m=1.60, v_distance_mps=0.0, distance_source="GROUND"
         )
-    assert 60 <= l_m <= 160 and l_m == r_m, f"Expected proportional mid speed at 1.55m: L={l_m}, R={r_m}"
+    assert 60 <= l_m <= 160 and l_m == r_m, f"Expected proportional mid speed when full_power off: L={l_m}, R={r_m}"
 
     ctrl_fwd = DualPIDCartController(CartConfig())
     for step in range(15):
@@ -432,7 +432,7 @@ def test_5_uart_protocol_and_sensor_bypass():
 def test_6_31_settings_persistence_and_reset():
     cfg = CartConfig()
     all_settings = cfg.settings_dict()
-    assert len(all_settings) == 36, f"Expected 36 persisted settings after T5, got {len(all_settings)}"
+    assert len(all_settings) == 37, f"Expected 37 persisted settings, got {len(all_settings)}"
 
     clean, errors = CartConfig.validate_settings({
         "yolo_conf_threshold": "0,55",
@@ -613,7 +613,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         res = client.get("/api/telemetry")
         assert res.status_code == 200
         telem = res.get_json()
-        assert len(telem["settings"]) == 36
+        assert len(telem["settings"]) == 37
         assert "d1_front" in telem["sensors"] and "d2_rear" in telem["sensors"]
         assert "distance_confidence" in telem["vision"] and "bearing_deg" in telem["vision"]
         assert "turn_calibration" in telem

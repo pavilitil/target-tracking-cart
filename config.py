@@ -73,7 +73,7 @@ class CartConfig:
     #   box_height = 233 px -> 1.50 m (outer follow threshold)
     distance_calib_k: float = 350.0  # Legacy demo-only constant (unused in control loop)
     follow_distance_m: float = 1.25  # Desired following distance (m)
-    follow_band_m: float = 0.15      # Deadband width around follow_distance_m (m)
+    follow_band_m: float = 0.25      # Deadband width around follow_distance_m (m) to prevent stutter
     target_distance_min_m: float = 1.00
     target_distance_max_m: float = 1.50
 
@@ -84,13 +84,14 @@ class CartConfig:
     hold_band_near_px: int = 65
 
     # --- Proportional Bearing Steering & Curve Mixing ---
-    steer_kp_deg: float = 4.5           # Steering gain (PWM per degree of predicted bearing)
+    steer_kp_deg: float = 6.0           # Steering gain (PWM per degree of predicted bearing)
     steer_deadband_deg: float = 3.0     # Bearing deadband around center (deg)
     steer_lead_s: float = 0.15          # Lead time on bearing rate (s) to avoid overshoot
-    k_curve: float = 0.60               # Max angular/linear ratio while moving (inner >= 40%)
-    pivot_threshold_deg: float = 15.0   # Pivot in place when stationary and |e_pred| > this (deg)
-    turn_min_pwm: int = 150             # Breakaway PWM for 4WD in-place pivot
-    turn_max_pwm: int = 220             # Max PWM for 4WD in-place pivot
+    k_curve: float = 0.90               # Max inner-track slowdown ratio in curve (0.90 -> inner down to 10%/0)
+    pivot_threshold_deg: float = 8.0    # Pivot in place when stationary and |e_pred| > this (deg)
+    turn_min_pwm: int = 255             # Breakaway PWM for 4WD in-place pivot (100% for JGY-370 + L298N)
+    turn_max_pwm: int = 255             # Max PWM for 4WD in-place pivot
+    ai_full_power_mode: bool = True     # Keep outer track at 100% (speed_max_forward_pwm) in AI drive/turns
     steer_kp: float = 1.60              # Legacy compat (not persisted)
     steer_ki: float = 0.015             # Legacy compat (not persisted)
     steer_kd: float = 0.085             # Legacy compat (not persisted)
@@ -183,13 +184,14 @@ class CartConfig:
         "steer_kp_deg": (0.5, 30.0),
         "steer_deadband_deg": (0.5, 15.0),
         "steer_lead_s": (0.0, 0.50),
-        "k_curve": (0.10, 0.95),
-        "pivot_threshold_deg": (5.0, 45.0),
-        "turn_min_pwm": (50, 240),
+        "k_curve": (0.10, 1.00),
+        "pivot_threshold_deg": (4.0, 45.0),
+        "turn_min_pwm": (50, 255),
         "turn_max_pwm": (80, 255),
     }
 
     PERSISTED_BOOL_SETTINGS: ClassVar[Tuple[str, ...]] = (
+        "ai_full_power_mode",
         "corner_search_enabled",
         "invert_left_motor",
         "invert_right_motor",
