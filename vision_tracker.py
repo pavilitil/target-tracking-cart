@@ -63,6 +63,12 @@ class DetectionResult:
     color_match: float = 0.0    # Dual-zone HSV histogram correlation (0.0..1.0)
     posture_state: str = "STANDING"  # "STANDING" | "CROUCHED" | "CLIPPED_NEAR"
     raw_box_height: int = 0     # Uncompensated pixel height before posture compensation
+    # D1 is much closer than the camera places the person and the camera alone cannot settle it yet
+    distance_conflict: bool = False
+    # D1 sees something else than the person: the obstacle limits apply, the distance is the camera's
+    front_object: bool = False
+    track_hits: int = 0         # Detections in a row, 0 while the person is not seen
+    distance_debug: Optional[Dict[str, Any]] = None  # Candidates before the filter, for /api/telemetry
     operator_id: str = ""
     operator_name: str = ""
     operator_thumb: str = ""
@@ -72,6 +78,19 @@ SHOULDER_WIDTH_M = 0.45
 SIDE_EDGE_PX = 4            # A box closer than this to a side edge counts as cut off
 DIST_JUMP_M = 0.50          # A distance this far from the prediction needs confirmation
 DIST_HOLD_MAX_S = 1.0       # How long the last trusted distance may replace a missing one
+
+# Does the front echo belong to the person? The box width gives the distance only roughly: the same
+# person is ~0.45 m wide from the front, ~0.25 m from the side, and the tilted camera sees only the
+# legs up close. These are bench parameters: check them against floor marks before relying on them.
+US_REF_TOL_M = 0.60         # Allowed difference from GROUND / BBOX_FULL
+US_WIDTH_FAR_M = 0.35       # An echo may be this much farther than the width says
+US_WIDTH_RATIO_MIN = 0.55   # A person turned sideways: 0.25 m of the 0.45 m the width is computed with
+US_NEAR_MARGIN_M = 0.10     # The sensor sits in front of the lens
+FULL_WIDTH_RATIO_MAX = 1.35  # BBOX_FULL farther than this against the width: a part of the body is hidden
+OBJECT_GAP_M = 0.15         # The person has to be clearly behind the echo ...
+OBJECT_CONFIRM_RESULTS = 3  # ... in this many results in a row to call the echo another object
+CONFLICT_CLEAR_RESULTS = 2  # Results without a contradiction before the cart may drive again
+WIDTH_LEARN_RESULTS = 8     # Echo and width have to agree this long before the width is corrected
 
 
 def compute_camera_focal_px(width_px: int, hfov_deg: float) -> float:
@@ -85,7 +104,30 @@ def compute_bearing_rad(cx: float, width_px: int, focal_px: float) -> float:
     return math.atan((float(cx) - float(width_px) * 0.5) / max(1.0, float(focal_px)))
 
 
-def estimate_distance(
+@dataclass
+class DistanceEstimate:
+    """One reading of all distance sources, before the jump filter."""
+
+    distance_m: float = 0.0
+    source: str = "UNKNOWN"
+    confidence: float = 0.0
+    us_m: Optional[float] = None         # Median front echo, whoever it belongs to
+    ground_m: Optional[float] = None
+    full_m: Optional[float] = None
+    width_m: Optional[float] = None      # From the box width, corrected by the learned scale
+    width_raw_m: Optional[float] = None  # The same without the correction (independent of the echo)
+    person_min_m: float = 0.0            # The closest distance at which the box can look like this
+    # "OK" | "CLOSER_THAN_PERSON" | "FARTHER_THAN_PERSON" | "OFF_AXIS" | "NO_ECHO" | "BYPASS"
+    us_verdict: str = "NO_ECHO"
+
+
+def estimate_distance(*args: Any, **kwargs: Any) -> Tuple[float, str, float]:
+    """`analyze_distance()` reduced to (distance_m, source, confidence)."""
+    est = analyze_distance(*args, **kwargs)
+    return est.distance_m, est.source, est.confidence
+
+
+def analyze_distance(
     bbox: Tuple[int, int, int, int],
     d1_front_cm: Optional[int],
     bearing_rad: float,
@@ -94,16 +136,18 @@ def estimate_distance(
     sensor_bypass: bool = False,
     last_trusted_m: Optional[float] = None,
     width_scale: float = 1.0,
-) -> Tuple[float, str, float]:
+) -> DistanceEstimate:
     """
-    Geometric distance estimator returning (distance_m, source, confidence).
+    Geometric distance estimator. It only decides whose echo D1 is; an echo that is not taken for the
+    person still limits the speed and stops the cart in the controller and in the ESP32.
     Priority:
       1. US + GROUND weighted average (0.60 * US + 0.40 * GROUND) when both valid
       2. US (|bearing| <= 10°, median of the last samples in 20..300 cm) when it agrees with the
-         camera: ±0.6 m from GROUND/BBOX_FULL, or not farther than WIDTH + 0.35 m. An HC-SR04 that
-         lost its echo reads far, so a far reading alone never overrules the picture.
+         camera: ±0.6 m from GROUND/BBOX_FULL, or between person_min_m and WIDTH + 0.35 m. The
+         uncorrected width is compared, because the correction was learned from the echo itself.
       3. GROUND plane from bottom edge (y2 < H - 6, elevation depression > 2°)
-      4. BBOX_FULL (only when both top and bottom edges are inside the frame)
+      4. BBOX_FULL (both top and bottom edges inside the frame, and not much farther than WIDTH:
+         a body half hidden by a table looks small, i.e. falsely far)
       5. WIDTH fallback (low confidence), corrected by `width_scale`
       6. HOLD: the box is cut by a side edge, so its width says nothing -> last trusted distance;
          UNKNOWN when there is none
@@ -132,46 +176,83 @@ def estimate_distance(
     if y1 > 6 and y2 < (h - 6) and bh >= 20.0:
         d_full = max(0.30, min(12.0, (focal * person_h) / bh))
 
-    # 3. Shoulder-width fallback. A box cut by one side edge looks narrow, i.e. falsely far; a box
-    # that fills the whole frame width is simply very close.
+    # 3. Shoulder-width fallback. A box cut by one side edge looks narrow, so it only says "not
+    # farther than this"; a box that fills the whole frame width is simply very close.
+    width_raw = (focal * SHOULDER_WIDTH_M) / bw
+    cut_left = x1 <= SIDE_EDGE_PX
+    cut_right = x2 >= (w - 1 - SIDE_EDGE_PX)
     d_width: Optional[float] = None
-    if (x1 > SIDE_EDGE_PX) == (x2 < (w - 1 - SIDE_EDGE_PX)):
-        d_width = max(0.30, min(12.0, (focal * SHOULDER_WIDTH_M) / bw * float(width_scale)))
+    if cut_left == cut_right:
+        d_width = max(0.30, min(12.0, width_raw * float(width_scale)))
+    if d_ground is None and d_full is not None and d_full > width_raw * FULL_WIDTH_RATIO_MAX:
+        d_full = None
 
-    # 4. Ultrasonic median (rejects wall behind legs if |US - cam| > 0.6 m)
+    # 4. The closest distance at which this person can produce this box
+    if cut_left and cut_right:
+        person_min = 0.0
+    else:
+        # A cut box shows at least half of the person: the tracked centre is inside the picture
+        person_min = width_raw * US_WIDTH_RATIO_MIN * (0.5 if cut_left or cut_right else 1.0) - US_NEAR_MARGIN_M
+    d_cam_ref = d_ground if d_ground is not None else d_full
+    if d_cam_ref is not None:
+        person_min = min(person_min, d_cam_ref - US_REF_TOL_M) if d_ground is None else d_ground - US_REF_TOL_M
+    person_min = max(0.0, person_min)
+
+    # 5. Ultrasonic median: is it the person?
     d_us: Optional[float] = None
-    if (not sensor_bypass) and abs(math.degrees(bearing_rad)) <= 10.0:
-        samples: List[int] = []
-        if us_history:
-            samples = [int(v) for v in us_history if v is not None and 20 <= int(v) <= 300]
-        elif d1_front_cm is not None and 20 <= int(d1_front_cm) <= 300:
-            samples = [int(d1_front_cm)]
-        if samples:
-            samples_sorted = sorted(samples)
-            us_med_cm = samples_sorted[len(samples_sorted) // 2]
-            cand_us = us_med_cm / 100.0
-            d_cam_ref = d_ground if d_ground is not None else d_full
-            if d_cam_ref is not None:
-                us_ok = abs(cand_us - d_cam_ref) <= 0.60
-            else:
-                d_near_ref = d_width if d_width is not None else last_trusted_m
-                us_ok = d_near_ref is not None and cand_us <= d_near_ref + 0.35
-            if us_ok:
-                d_us = cand_us
+    cand_us: Optional[float] = None
+    verdict = "NO_ECHO"
+    samples: List[int] = []
+    if us_history:
+        samples = [int(v) for v in us_history if v is not None and 20 <= int(v) <= 300]
+    elif d1_front_cm is not None and 20 <= int(d1_front_cm) <= 300:
+        samples = [int(d1_front_cm)]
+    if samples:
+        cand_us = sorted(samples)[len(samples) // 2] / 100.0
+    if sensor_bypass:
+        verdict = "BYPASS"
+    elif cand_us is not None:
+        if d_cam_ref is not None:
+            near_m, far_m = d_cam_ref - US_REF_TOL_M, d_cam_ref + US_REF_TOL_M
+        else:
+            near_m = person_min
+            far_m = min(width_raw, d_width if d_width is not None else width_raw) + US_WIDTH_FAR_M
+        if abs(math.degrees(bearing_rad)) > 10.0:
+            verdict = "OFF_AXIS"
+        elif cand_us < near_m:
+            verdict = "CLOSER_THAN_PERSON"
+        elif cand_us > far_m:
+            verdict = "FARTHER_THAN_PERSON"
+        else:
+            verdict = "OK"
+            d_us = cand_us
 
     if d_us is not None and d_ground is not None:
-        return round(0.60 * d_us + 0.40 * d_ground, 3), "US+GROUND", 0.95
-    if d_us is not None:
-        return round(d_us, 3), "US", 0.90
-    if d_ground is not None:
-        return round(d_ground, 3), "GROUND", 0.80
-    if d_full is not None:
-        return round(d_full, 3), "BBOX_FULL", 0.70
-    if d_width is not None:
-        return round(d_width, 3), "WIDTH", 0.35
-    if last_trusted_m is not None:
-        return round(float(last_trusted_m), 3), "HOLD", 0.20
-    return 0.0, "UNKNOWN", 0.0
+        value, source, conf = 0.60 * d_us + 0.40 * d_ground, "US+GROUND", 0.95
+    elif d_us is not None:
+        value, source, conf = d_us, "US", 0.90
+    elif d_ground is not None:
+        value, source, conf = d_ground, "GROUND", 0.80
+    elif d_full is not None:
+        value, source, conf = d_full, "BBOX_FULL", 0.70
+    elif d_width is not None:
+        value, source, conf = d_width, "WIDTH", 0.35
+    elif last_trusted_m is not None:
+        value, source, conf = min(float(last_trusted_m), max(0.30, width_raw)), "HOLD", 0.20
+    else:
+        value, source, conf = 0.0, "UNKNOWN", 0.0
+    return DistanceEstimate(
+        distance_m=round(value, 3),
+        source=source,
+        confidence=conf,
+        us_m=cand_us,
+        ground_m=d_ground,
+        full_m=d_full,
+        width_m=d_width,
+        width_raw_m=width_raw,
+        person_min_m=person_min,
+        us_verdict=verdict,
+    )
 
 
 def read_cpu_temperature_c() -> float:
@@ -850,6 +931,17 @@ class PersonTracker:
         self._dist_trusted_m: Optional[float] = None
         self._dist_trusted_time: float = 0.0
         self._dist_jump_count: int = 0
+        self._dist_jump_m: Optional[float] = None   # Last candidate that waits for confirmation
+        self._dist_jump_time: float = 0.0
+        self._person_min_log: deque = deque(maxlen=OBJECT_CONFIRM_RESULTS)  # (time, person_min_m)
+        self._conflict: bool = False
+        self._conflict_time: float = 0.0
+        self._conflict_us_m: float = 0.0
+        self._conflict_clear: int = 0
+        self._front_object: bool = False
+        self._width_agree: int = 0
+        self._track_hits: int = 0
+        self._dist_debug: Dict[str, Any] = {}
         self._width_scale: float = 1.0
         self._last_distance_source: str = "NONE"
         self._last_distance_conf: float = 0.0
@@ -1007,11 +1099,19 @@ class PersonTracker:
             self._locked_bw = None
             self._last_seen_time = None
             self._raw_visible = False
+            self._track_hits = 0
 
     def _reset_distance_locked(self) -> None:
         self.dist_filter.reset()
         self._dist_trusted_m = None
         self._dist_jump_count = 0
+        self._dist_jump_m = None
+        self._person_min_log.clear()
+        self._conflict = False
+        self._conflict_clear = 0
+        self._front_object = False
+        self._width_agree = 0
+        self._dist_debug = {}
         self._width_scale = 1.0
 
     def _update_distance_locked(
@@ -1027,7 +1127,7 @@ class PersonTracker:
         trusted = self._dist_trusted_m
         if trusted is not None and (now - self._dist_trusted_time) > DIST_HOLD_MAX_S:
             trusted = None
-        raw_m, src, conf = estimate_distance(
+        est = analyze_distance(
             bbox,
             d1_front_cm=d1_front_cm,
             bearing_rad=bearing_rad,
@@ -1037,36 +1137,118 @@ class PersonTracker:
             last_trusted_m=trusted,
             width_scale=self._width_scale,
         )
-        self._last_distance_source = src
-        self._last_distance_conf = conf
-        if src == "UNKNOWN":
-            return
-        if src == "HOLD":
-            self.dist_filter.update(raw_m, now)
-            return
+        self._update_conflict_locked(est, now)
+        rejected = self._accept_distance_locked(est, now)
+        if not rejected:
+            self._last_distance_source = est.source
+            self._last_distance_conf = est.confidence
+            self._learn_width_locked(est, now)
+        else:
+            self._width_agree = 0
+        self._dist_debug = {
+            "candidate_source": est.source,
+            "candidate_m": est.distance_m,
+            "us_m": est.us_m,
+            "ground_m": est.ground_m,
+            "full_m": est.full_m,
+            "width_m": est.width_m,
+            "width_raw_m": est.width_raw_m,
+            "person_min_m": est.person_min_m,
+            "width_scale": self._width_scale,
+            "us_verdict": est.us_verdict,
+            "rejected": rejected,
+        }
 
+    def _update_conflict_locked(self, est: DistanceEstimate, now: float) -> None:
+        """
+        A front echo much closer than the camera places the person is another object or a false echo.
+        The camera has to say so several times in a row; until then the cart must not drive on it.
+        """
+        self._person_min_log.append((now, est.person_min_m))
+        closer = est.us_verdict == "CLOSER_THAN_PERSON" and est.us_m is not None
+        if closer:
+            self._conflict_us_m = float(est.us_m)
+        camera_sure = len(self._person_min_log) == OBJECT_CONFIRM_RESULTS and all(
+            now - t <= DIST_HOLD_MAX_S and near_m >= self._conflict_us_m + OBJECT_GAP_M
+            for t, near_m in self._person_min_log
+        )
+        self._front_object = closer and camera_sure
+        if closer and not camera_sure:
+            self._conflict = True
+            self._conflict_time = now
+            self._conflict_clear = 0
+        elif self._conflict:
+            # A missing echo proves nothing: a sure camera, readings without a contradiction or
+            # time end the wait
+            if est.us_verdict not in ("NO_ECHO", "OFF_AXIS"):
+                self._conflict_clear += 1
+            if (
+                camera_sure
+                or self._conflict_clear >= CONFLICT_CLEAR_RESULTS
+                or now - self._conflict_time > DIST_HOLD_MAX_S
+            ):
+                self._conflict = False
+
+    def _accept_distance_locked(self, est: DistanceEstimate, now: float) -> str:
+        """Feeds the distance filter. Returns why the candidate was rejected, or ""."""
+        if est.source == "UNKNOWN":
+            return ""
+        raw_m = est.distance_m
+        if est.source == "HOLD":
+            self.dist_filter.update(raw_m, now)
+            return ""
         pred_m, _ = self.dist_filter.predict(
             now, decay_tau=self.cfg.occlusion_decay_tau_s, max_horizon=self.cfg.track_predict_horizon_s
         )
         if pred_m is not None and abs(raw_m - pred_m) > DIST_JUMP_M:
-            # Closer needs 2 results in a row, farther (the cart would speed up) needs 3
-            self._dist_jump_count += 1
-            if self._dist_jump_count < (3 if raw_m > pred_m else 2):
-                return
+            # Closer needs 2 results in a row, farther (the cart would speed up) needs 3, and they
+            # have to agree with each other: 0.6, 3.9, 0.6 m confirm nothing
+            farther = raw_m > pred_m
+            same = (
+                self._dist_jump_m is not None
+                and abs(raw_m - self._dist_jump_m) <= DIST_JUMP_M
+                and (self._dist_jump_m > pred_m) == farther
+                and now - self._dist_jump_time <= DIST_HOLD_MAX_S
+            )
+            self._dist_jump_count = self._dist_jump_count + 1 if same else 1
+            self._dist_jump_m = raw_m
+            self._dist_jump_time = now
+            if self._dist_jump_count < (3 if farther else 2):
+                return "JUMP_FARTHER" if farther else "JUMP_CLOSER"
             self.dist_filter.reset()
         self._dist_jump_count = 0
+        self._dist_jump_m = None
         self.dist_filter.update(raw_m, now)
         self._dist_trusted_m = raw_m
         self._dist_trusted_time = now
+        return ""
 
-        # While ultrasound and width are both available, learn how far off the width is for this
-        # person and camera tilt, so that losing the ultrasound does not shift the distance.
-        x1, _y1, x2, _y2 = bbox
-        cut = x1 <= SIDE_EDGE_PX or x2 >= int(self.cfg.frame_width) - 1 - SIDE_EDGE_PX
-        if src in ("US", "US+GROUND", "GROUND") and not cut:
-            width_m = (focal * SHOULDER_WIDTH_M) / max(1.0, float(x2 - x1))
-            ratio = max(0.65, min(1.10, raw_m / max(0.10, width_m)))
-            self._width_scale += 0.10 * (ratio - self._width_scale)
+    def _learn_width_locked(self, est: DistanceEstimate, now: float) -> None:
+        """
+        While another source is available, learn how far off the width is for this person and camera
+        tilt, so that losing the ultrasound does not shift the distance. An echo that only the width
+        itself confirms has to agree with it for a while: a short false echo must not teach it.
+        """
+        if est.width_m is None or est.width_raw_m is None or self._conflict or self._front_object:
+            self._width_agree = 0
+            return
+        if est.source == "US" and est.full_m is None:
+            self._width_agree += 1
+            if self._width_agree < WIDTH_LEARN_RESULTS:
+                return
+        elif est.source not in ("US", "US+GROUND", "GROUND"):
+            self._width_agree = 0
+            return
+        ratio = max(0.65, min(1.10, est.distance_m / max(0.10, est.width_raw_m)))
+        self._width_scale += 0.10 * (ratio - self._width_scale)
+
+    def _distance_fields_locked(self) -> Dict[str, Any]:
+        return {
+            "distance_conflict": self._conflict,
+            "front_object": self._front_object,
+            "track_hits": self._track_hits if self._raw_visible else 0,
+            "distance_debug": dict(self._dist_debug),
+        }
 
     def get_last_raw_bbox(self) -> Optional[Tuple[int, int, int, int]]:
         with self._lock:
@@ -1479,8 +1661,10 @@ class PersonTracker:
                 self._last_conf = conf
                 self._last_seen_time = sample_time
                 self._raw_visible = True
+                self._track_hits += 1
             else:
                 self._raw_visible = False
+                self._track_hits = 0
                 self._last_raw_bbox = None
                 self._last_dual_pair = None
                 self._last_color_match = 0.0
@@ -1637,6 +1821,7 @@ class PersonTracker:
                     operator_id=self._last_op_id,
                     operator_name=self._last_op_name,
                     operator_thumb=self._last_op_thumb,
+                    **self._distance_fields_locked(),
                 )
 
             if elapsed_since_seen < self.cfg.target_lost_timeout_s:
@@ -1698,6 +1883,7 @@ class PersonTracker:
                     operator_id=self._last_op_id,
                     operator_name=self._last_op_name,
                     operator_thumb=self._last_op_thumb,
+                    **self._distance_fields_locked(),
                 )
 
             self.cx_filter.reset()

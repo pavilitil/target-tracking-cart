@@ -7,8 +7,10 @@ They need no hardware, camera or serial port: time, sensors and detections are s
     python test_follow.py 13         # one suite
 """
 
+import math
 import os
 import random
+import shutil
 import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,6 +20,7 @@ os.environ.setdefault("CART_OPERATORS_FILE", os.path.join(tempfile.gettempdir(),
 
 from config import CartConfig
 from pid_controller import DualPIDCartController
+from vision_tracker import PersonTracker, SHOULDER_WIDTH_M, analyze_distance, compute_camera_focal_px
 
 TICK = 1.0 / 30.0
 # Tunables of the test drive of 23.12.2026
@@ -145,7 +148,194 @@ def test_13_obstacle_protection():
     print("[PASS] 13/15 Obstacle protection: 34..76 cm, both sides, turns, search, sudden obstacle, lost link.")
 
 
-SUITES = {13: test_13_obstacle_protection}
+class Follow(Drive):
+    """Detections go through the real tracker (distance, jump filter) and then to the controller."""
+
+    def __init__(self, ai_fps: float = 6.0, **changes: Any) -> None:
+        super().__init__(cart_config(allow_simulation="always", preferred_detector="demo", **changes))
+        self._dir = tempfile.mkdtemp(prefix="cart_follow_")
+        self.eyes = PersonTracker(self.cfg, base_dir=self._dir, operators_path=os.path.join(self._dir, "o.json"))
+        self.eyes.stop()
+        self.period = 1.0 / ai_fps
+        self.next_ai = 0.0
+        self.sources: List[str] = []
+        self.det = None
+
+    def close(self) -> None:
+        shutil.rmtree(self._dir, ignore_errors=True)
+
+    def step(self, seconds: float, width_m: Optional[float], d1: int, d2: int = 200, side: Tuple[int, int] = (150, 150),
+             bearing: float = 0.0, box: Optional[Tuple[int, int, int, int]] = None, **kw: Any) -> List[Tuple[int, int]]:
+        """`width_m` is the distance that the box width stands for; None = nobody in the picture."""
+        out = []
+        for _ in range(int(round(seconds / TICK))):
+            self.now += TICK
+            self.eyes._us_history.append(d1)
+            if self.now >= self.next_ai:
+                self.next_ai = self.now + self.period
+                raw = box or (None if width_m is None else person_box(width_m, bearing))
+                self.eyes._apply_inference_output(raw, 0.8, "TEST", self.now, 1, d1_front_cm=d1)
+            det = self.det = self.eyes._build_current_result(640, 480, self.now)
+            sensors = (d1, d2) + side
+            left, right, self.metrics = self.ctrl.compute_auto_command(
+                detected=det.detected, cx=det.cx, cy=det.cy, box_height=det.box_height, box_width=det.box_width,
+                sensors_cm=sensors, vx=det.vx, v_box_height=det.v_box_height, now=self.now,
+                posture_state=det.posture_state, distance_m=det.distance_m, v_distance_mps=det.v_distance_mps,
+                distance_source=det.distance_source, bearing_deg=det.bearing_deg,
+                distance_conflict=det.distance_conflict, front_object=det.front_object, **kw)
+            check_interlock((left, right), d1, d2, "tracker and controller")
+            self.sources.append(det.distance_source)
+            out.append((left, right))
+        return out
+
+
+FOCAL = compute_camera_focal_px(640, 36.0)
+
+
+def person_box(width_m: float, bearing: float = 0.0, top: int = 0, bottom: int = 479) -> Tuple[int, int, int, int]:
+    """Box of a person whose width stands for `width_m`; the tilted camera cuts the feet and the head."""
+    half = FOCAL * SHOULDER_WIDTH_M / width_m / 2.0
+    cx = 320.0 + FOCAL * math.tan(math.radians(bearing))
+    return int(max(0, cx - half)), top, int(min(639, cx + half)), bottom
+
+
+def moving(cmds: List[Tuple[int, int]]) -> bool:
+    return any(left > 0 and right > 0 for left, right in cmds)
+
+
+# Suite 14: whose echo is it - the person's or something else's
+def test_14_distance_to_the_person():
+    cfg = cart_config()
+
+    def verdict(box, d1, bearing=0.0, **kw):
+        return analyze_distance(box, d1_front_cm=d1, bearing_rad=math.radians(bearing), cfg=cfg, **kw)
+
+    # Boxes and echoes of the six stops of 23.12.2026: (box width px, D1 cm)
+    for width_px, d1 in ((241, 62), (144, 63), (210, 62), (134, 58), (115, 65), (171, 64)):
+        box = (320 - width_px // 2, 0, 320 + width_px // 2, 479)
+        est = verdict(box, d1)
+        assert est.us_verdict == "CLOSER_THAN_PERSON" and est.source == "WIDTH", f"{width_px} px, {d1} cm: {est}"
+        # the rule is geometric, no particular reading is special
+        for other in range(20, 76, 5):
+            assert verdict(box, other).source == "WIDTH", f"{width_px} px, {other} cm"
+    # People who really are close: from the front, sideways (narrow box), filling the picture
+    for box, d1 in ((person_box(0.75), 60), (person_box(1.1), 100), (person_box(1.05), 60),
+                    ((0, 0, 639, 479), 25), ((0, 0, 639, 479), 45)):
+        est = verdict(box, d1)
+        assert est.source == "US" and abs(est.distance_m - d1 / 100.0) < 0.01, f"{box}, {d1} cm: {est}"
+    # A far echo behind a close person never pulls the distance out, off axis D1 sees something else
+    assert verdict(person_box(1.0), 180).us_verdict == "FARTHER_THAN_PERSON"
+    assert verdict(person_box(1.0, 14.0), 90, 14.0).us_verdict == "OFF_AXIS"
+    # No echo (400) is no distance, an echo below 20 cm is not taken for the person
+    assert verdict(person_box(2.6), 400).us_verdict == "NO_ECHO" and verdict(person_box(2.6), 17).source == "WIDTH"
+    # The learned width correction comes from the echo, so it must not vouch for the echo
+    assert verdict(person_box(2.6), 58, width_scale=0.65).us_verdict == "CLOSER_THAN_PERSON"
+    # A box cut by a side edge gives no distance, only a limit
+    cut = (0, 0, 300, 479)
+    assert verdict(cut, 400).source == "UNKNOWN"
+    assert verdict(cut, 400, last_trusted_m=4.0).distance_m < 1.6
+    # A person half hidden by a table: a small box is not a person 5 m away
+    hidden = verdict((120, 100, 520, 400), 400)
+    assert hidden.source == "WIDTH" and hidden.distance_m < 1.3, hidden
+    # +20 deg and 36 deg: the feet are never in the picture, GROUND cannot appear
+    assert not any(verdict((200, 0, 400, y2), 400).ground_m for y2 in range(200, 480))
+    assert verdict((200, 0, 400, 460), 400).ground_m is None
+    level = cart_config(camera_pitch_deg=5.0)
+    assert analyze_distance((200, 0, 400, 470), None, 0.0, cfg=level).ground_m is not None
+
+    # Person at 2.6 m, then D1 drops to 58 cm as in the drive: slower, but no stop and no US label
+    for fps in (12.0, 6.0, 3.5):
+        run = Follow(fps)
+        run.step(2.0, 2.6, 250)
+        free = run.step(0.5, 2.6, 250)[-1][0]
+        near = run.step(4.0, 2.6, 58)
+        slowed = near[-1][0]
+        assert all(left > 0 for left, _ in near), f"Stopped in the free aisle at {fps} fps: {run.reason}"
+        assert slowed <= free * (58 - 35) / 40.0 + 2, f"58 cm must still slow the cart: {slowed} of {free}"
+        assert run.det.front_object and not run.det.distance_conflict and "US" not in run.sources[-60:]
+        assert run.det.distance_m > 2.0 and run.eyes._width_scale > 0.9, "A foreign echo changed the distance"
+        # the object is real and comes closer: full stop, and a gentle start when it is gone
+        assert run.step(0.5, 2.6, 34)[0] == (0, 0)
+        assert run.step(1.0, 2.6, 17)[-1] == (0, 0)
+        first = run.step(0.1, 2.6, 250)
+        assert first[0][0] <= 21, f"Jump after the obstacle: {first}"
+        run.close()
+
+    # Echo is short from the very beginning: the camera has to prove itself before the cart moves
+    run = Follow(6.0)
+    start = run.step(0.25, 2.6, 58)
+    assert not moving(start) and run.det.distance_conflict and "DISTANCE_CONFLICT_HOLD" in run.reason
+    assert moving(run.step(1.5, 2.6, 58)), "Stands forever although the camera is sure"
+    run.close()
+
+    # The person steps close in one moment: the older, far pictures do not count
+    run = Follow(6.0)
+    run.step(2.0, 2.6, 250)
+    run.step(0.6, 0.85, 60)
+    assert run.step(1.0, 0.85, 60)[-1] == (0, 0) and run.det.distance_source == "US"
+    assert abs(run.det.distance_m - 0.6) < 0.1
+    # and leaves again: following resumes by itself
+    assert moving(run.step(2.0, 2.4, 230))
+    run.close()
+
+    # Neither person nor object for sure: wait in place, however long it lasts, then go on smoothly
+    run = Follow(6.0)
+    run.step(1.0, 1.4, 130)
+    run.step(1.0, 1.4, 58)
+    assert set(run.step(6.0, 1.4, 58)) == {(0, 0)} and run.det.distance_conflict
+    resume = run.step(2.0, 1.6, 150)
+    assert moving(resume) and all(b[0] - a[0] <= 41 for a, b in zip(resume, resume[1:]))  # ramp + dead zone
+    run.close()
+
+    # One missing echo (400) does not end the doubt
+    run = Follow(6.0)
+    run.step(1.0, 1.4, 58)
+    run.step(0.4, 1.4, 400)
+    assert run.det.distance_conflict
+    run.close()
+
+    # Half of the person is outside the picture: no distance, so no driving, but the cart turns to them
+    run = Follow(6.0)
+    cut = person_box(1.2, 14.0)
+    assert cut[2] == 639
+    cmds = run.step(1.5, None, 200, box=cut, bearing=0.0)
+    assert not moving(cmds) and any(left > 0 > right for left, right in cmds), run.reason
+    run.close()
+
+    # Hold at 1 m, and a standing person is not approached when the echo is lost
+    run = Follow(6.0)
+    run.step(3.0, 1.1, 100)
+    assert set(run.step(4.0, 1.1, 100) + run.step(3.0, 1.1, 400)) == {(0, 0)}
+    run.close()
+
+    # Contradicting jumps do not confirm each other and do not take over the label
+    eyes = Follow(6.0)
+    eyes.step(1.0, 1.05, 100)
+    tracker = eyes.eyes
+    assert tracker._last_distance_source == "US"
+    now = eyes.now
+    tracker._us_history.clear()
+    for i, width_m in enumerate((2.2, 3.4, 2.2, 3.4, 2.2, 3.4)):
+        now += 0.05
+        tracker._apply_inference_output(person_box(width_m), 0.8, "TEST", now, 1, d1_front_cm=400)
+        assert tracker._last_distance_source == "US" and tracker._dist_debug["rejected"] == "JUMP_FARTHER", i
+        assert abs(tracker.dist_filter.x - 1.0) < 0.1 and tracker._dist_trusted_m < 1.2
+    for _ in range(3):
+        now += 0.05
+        tracker._apply_inference_output(person_box(3.4), 0.8, "TEST", now, 1, d1_front_cm=400)
+    assert tracker._last_distance_source == "WIDTH" and tracker.dist_filter.x > 3.0
+    eyes.close()
+
+    # A short false echo that passes for a close person does not spoil the width afterwards
+    run = Follow(6.0)
+    run.step(1.0, 1.2, 110)
+    run.step(0.6, 1.2, 58)
+    assert run.eyes._width_scale > 0.95, run.eyes._width_scale
+    run.close()
+    print("[PASS] 14/15 Distance: foreign echo, close person, contradiction, cut and hidden boxes, jumps, resume.")
+
+
+SUITES = {13: test_13_obstacle_protection, 14: test_14_distance_to_the_person}
 
 if __name__ == "__main__":
     for number in [int(a) for a in sys.argv[1:]] or sorted(SUITES):

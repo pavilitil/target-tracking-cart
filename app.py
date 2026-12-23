@@ -805,6 +805,8 @@ class RobotCartSupervisor:
                         v_distance_mps=det.v_distance_mps,
                         distance_source=det.distance_source,
                         bearing_deg=det.bearing_deg,
+                        distance_conflict=det.distance_conflict,
+                        front_object=det.front_object,
                         visual_yaw_deg=vis_yaw_deg,
                         visual_yaw_response=vis_yaw_resp,
                     )

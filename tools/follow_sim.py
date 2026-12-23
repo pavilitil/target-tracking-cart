@@ -239,6 +239,8 @@ class FollowSim:
                     v_distance_mps=det.v_distance_mps,
                     distance_source=det.distance_source,
                     bearing_deg=det.bearing_deg,
+                    distance_conflict=det.distance_conflict,
+                    front_object=det.front_object,
                     visual_yaw_deg=yaw if need_yaw else None,
                     visual_yaw_response=0.5 if need_yaw else 0.0,
                 )

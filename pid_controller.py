@@ -310,6 +310,7 @@ class DualPIDCartController:
         now: float,
         yaw_deg: Optional[float],
         yaw_response: float,
+        threshold_deg: float,
     ) -> float:
         """
         In-place turn towards the target. The camera bearing is ~0.15 s old, so steering by it at
@@ -324,7 +325,7 @@ class DualPIDCartController:
             self._pivot_state = "NONE"
 
         if self._pivot_state == "NONE":
-            if abs(e_pred_deg) <= float(self.cfg.pivot_threshold_deg):
+            if abs(e_pred_deg) <= threshold_deg:
                 return 0.0
             self._pivot_state = "TURN"
             self._pivot_dir = 1 if e_pred_deg > 0.0 else -1
@@ -387,10 +388,15 @@ class DualPIDCartController:
         visual_yaw_deg: Optional[float] = None,
         visual_yaw_response: float = 0.0,
         box_width: int = 0,
+        distance_conflict: bool = False,
+        front_object: bool = False,
     ) -> Tuple[int, int, Dict[str, Any]]:
         """
         Calculates (left_pwm, right_pwm, debug_metrics) in AUTO AI mode.
         sensors_cm = (D1_front, D2_rear, D3_left, D4_right) in centimeters.
+        distance_conflict: D1 and the camera contradict each other, do not drive towards the person.
+        front_object: D1 sees something in front of the person; it slows and stops the cart as any
+        obstacle, and the cart must not push harder because the distance does not shrink.
         """
         if now is None:
             now = time.monotonic()
@@ -534,7 +540,11 @@ class DualPIDCartController:
                     if v_norm > 0.0 or eff_err > 0.10:
                         min_pwm = min(max_pwm, float(self.cfg.drive_min_pwm))
                         raw_linear = min_pwm + (max_pwm - min_pwm) * v_norm
-                        raw_linear = min(max_pwm, raw_linear + self._forward_boost(now, dt_dist))
+                        if front_object or d1_front < self.cfg.obstacle_stop_cm + 7:
+                            self._drive_since = None  # Never build up thrust against an obstacle
+                            self._drive_boost = 0.0
+                        else:
+                            raw_linear = min(max_pwm, raw_linear + self._forward_boost(now, dt_dist))
                         self.status_reason = (
                             f"FOLLOWING ({used_source})" if used_source != "CAMERA" else "FOLLOWING_FORWARD"
                         )
@@ -562,6 +572,9 @@ class DualPIDCartController:
                     raw_linear = 0.0
                     self.status_reason = "TOO_CLOSE_HOLD"
 
+            if raw_linear > 0.0 and distance_conflict:
+                raw_linear = 0.0
+                self.status_reason = f"DISTANCE_CONFLICT_HOLD ({d1_front}cm)"
             if raw_linear <= 0.0:
                 self._drive_since = None
                 self._drive_boost = 0.0
@@ -597,7 +610,12 @@ class DualPIDCartController:
                     max_curve_ang = float(self.cfg.k_curve) * raw_linear
                     raw_angular = max(-max_curve_ang, min(max_curve_ang, kp_deg * e_eff_deg))
             elif raw_linear == 0.0:
-                raw_angular = self._pivot_command(e_pred_deg, now, visual_yaw_deg, visual_yaw_response)
+                # A person cut off by the edge of the picture has no distance, and the visible half
+                # makes the bearing look smaller: turn earlier instead of waiting there for good
+                threshold_deg = float(self.cfg.pivot_threshold_deg) * (0.6 if dist_unknown else 1.0)
+                raw_angular = self._pivot_command(
+                    e_pred_deg, now, visual_yaw_deg, visual_yaw_response, threshold_deg
+                )
             else:
                 raw_angular = 0.0
                 self._pivot_state = "NONE"
