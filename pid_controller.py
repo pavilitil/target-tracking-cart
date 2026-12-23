@@ -6,7 +6,7 @@ and a differential-drive mixer that outputs left/right PWM.
 
 import math
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from config import CartConfig, CONFIG
 
 
@@ -182,6 +182,7 @@ class DualPIDCartController:
         # A turn on the spot needs both wheel directions, so one blocked side blocks all of it
         self._turn_block: str = ""            # "" | "FRONT" | "REAR" | "ESP32"
         self._turn_clear_since: Optional[float] = None
+        self._yaw_source: str = "NONE"        # How the last turn was measured: "VISUAL" | "TIMER" | "NONE"
 
         # In-place pivot: one burst metered by the measured yaw, then a pause for a fresh frame
         self._pivot_state: str = "NONE"       # "NONE" | "TURN" | "SETTLE"
@@ -390,7 +391,9 @@ class DualPIDCartController:
         dt = max(0.0, min(0.25, now - self._pivot_prev_time))
         self._pivot_prev_time = now
         if dt > 0.0:
-            if yaw_deg is not None and yaw_response >= 0.12:
+            measured = yaw_deg is not None and yaw_response >= 0.12
+            self._yaw_source = "VISUAL" if measured else "TIMER"
+            if measured:
                 step_deg = max(0.0, self._pivot_dir * float(yaw_deg))
             else:  # Blurred or empty picture: fall back to the typical turn rate after the ramp-up
                 step_deg = float(self.cfg.search_turn_rate_deg_s) * dt if elapsed > 0.30 else 0.0
@@ -460,6 +463,8 @@ class DualPIDCartController:
             self._turn_block = ""
         else:
             self._update_turn_block(d1_front, d2_rear, esp_state, now)
+        self._yaw_source = "NONE"
+        limits: List[str] = []  # Every protection that is active in this tick, for the telemetry
 
         frame_center_x = self.cfg.frame_width // 2
         error_x = 0.0
@@ -812,6 +817,7 @@ class DualPIDCartController:
                             self._search_blocked_since = None
                             self._begin_look_turn(now)
                         yaw_measured = visual_yaw_deg is not None and visual_yaw_response >= 0.12
+                        self._yaw_source = "VISUAL" if yaw_measured else "TIMER"
                         if yaw_measured:
                             dyaw = abs(float(visual_yaw_deg))
                         else:
@@ -877,10 +883,18 @@ class DualPIDCartController:
                 self.status_reason = "TARGET_LOST"
 
         base_reason = self.status_reason
+        asked_linear, asked_angular = raw_linear, raw_angular
+        if "CONFLICT" in base_reason:
+            limits.append("DISTANCE_CONFLICT")
+        if "REACQUIRE" in base_reason:
+            limits.append("REACQUIRE")
+        if self._turn_block:
+            limits.append(f"TURN_BLOCK_{self._turn_block}")
 
         # Ultrasonic obstacle limits (skipped when bench sensor_bypass is active)
         if not sensor_bypass:
             if d1_front <= self.cfg.obstacle_stop_cm:
+                limits.append("FRONT_STOP")
                 if raw_linear > 0:
                     raw_linear = 0.0
                 if self._smooth_linear > 0:
@@ -891,9 +905,11 @@ class DualPIDCartController:
                     max(1, self.cfg.obstacle_slow_cm - self.cfg.obstacle_stop_cm)
                 )
                 raw_linear *= max(0.0, min(1.0, scale))
+                limits.append("FRONT_SLOW")
                 self.status_reason = f"OBSTACLE_SLOWDOWN ({d1_front}cm)"
 
             if d2_rear <= self.cfg.obstacle_stop_cm:
+                limits.append("REAR_STOP")
                 if raw_linear < 0:
                     raw_linear = 0.0
                 if self._smooth_linear < 0:
@@ -902,7 +918,11 @@ class DualPIDCartController:
                     self.status_reason = f"OBSTACLE_REAR_STOP ({d2_rear}cm <= {self.cfg.obstacle_stop_cm}cm)"
 
             # Steer slightly away from a close side wall when moving forward
+            if min(d3_left, d4_right) < 20 and self._nav_state == "LOOK_TURN":
+                limits.append("SIDE_STOP")
             if raw_linear > 15.0 and self._nav_state == "NONE":
+                if min(d3_left, d4_right) < self.cfg.side_nudge_cm and d3_left != d4_right:
+                    limits.append("SIDE_NUDGE")
                 if d3_left < self.cfg.side_nudge_cm and d3_left < d4_right:
                     raw_angular += 28.0 * (1.0 - d3_left / float(max(1, self.cfg.side_nudge_cm)))
                 elif d4_right < self.cfg.side_nudge_cm and d4_right < d3_left:
@@ -979,6 +999,13 @@ class DualPIDCartController:
             "fused_distance_m": fused_dist_m,
             "nav_state": self._nav_state,
             "base_reason": base_reason,
+            "limits": limits,
+            # Wanted by the follow logic -> allowed by the limits and ramps. Not the wheel speed.
+            "asked_linear_pwm": round(asked_linear, 1),
+            "asked_angular_pwm": round(asked_angular, 1),
+            "allowed_left_pwm": left_pwm,
+            "allowed_right_pwm": right_pwm,
+            "yaw_source": self._yaw_source,
             "look_total_deg": round(self._look_total_accum_deg, 1),
         }
         return left_pwm, right_pwm, metrics

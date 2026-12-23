@@ -231,6 +231,13 @@ class UARTBridge:
         with self._lock:
             return self._stat_seq
 
+    def get_sensor_age_s(self) -> Optional[float]:
+        """Seconds since the last line from the ESP32, None before the first one or without a link."""
+        with self._lock:
+            if self._simulation_mode or not self._connected or self._last_rx_time <= 0.0:
+                return None
+            return max(0.0, time.monotonic() - self._last_rx_time)
+
     def set_simulated_distances(
         self, d1: Optional[int], d2: Optional[int], d3: Optional[int], d4: Optional[int]
     ) -> None:

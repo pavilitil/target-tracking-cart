@@ -200,11 +200,12 @@ sudo ./tools/setup_sd_protect.sh
 | :--- | :--- |
 | `app.py` | Цикл керування (30 FPS), Flask-сервер (`:5000`), REST API (`/api/network`, `/api/video_mode`, `/api/calibrate_turn/*`, `/api/esp32/flash`, `/api/system/poweroff`), PWA-маніфест і `/sw.js` |
 | `config.py` | 38 персистентних параметрів (`settings.json`, одноразова міграція старих файлів із резервною копією), валідація (включно з `obstacle_stop_cm >= 10`, `camera_hfov_deg` `25..120°`), `allow_simulation="auto"` |
-| `vision_tracker.py` | `Picamera2`/OpenCV/`DEMO_SIMULATOR`, `YOLOv8n-NCNN`, геометрична оцінка дистанції (`US+GROUND → US → GROUND → BBOX_FULL → WIDTH → HOLD → UNKNOWN`), `VisualYawEstimator` (`phaseCorrelate`), HSV Re-ID (`operators.json`), контроль CPU |
+| `vision_tracker.py` | `Picamera2`/OpenCV/`DEMO_SIMULATOR`, `YOLOv8n-NCNN`, геометрична оцінка дистанції (`US+GROUND → US → GROUND → BBOX_FULL → WIDTH → HOLD → UNKNOWN`), `VisualYawEstimator` (`phaseCorrelate`), HSV Re-ID (`operators.json`), контроль CPU. Відлуння D1 вважається відстанню до людини, лише якщо воно узгоджується з камерою; для зупинки перед перешкодою воно діє завжди |
 | `pid_controller.py` | Пропорційний регулятор швидкості в метрах (`kp_lin`/`kd_lin`, лінеаризація мертвої зони), пропорційне кермо по куту цілі (`steer_kp_deg`, `steer_lead_s`, кривизна `k_curve` без реверсу внутрішнього борту), покроковий пошук `LOOK` (до повного кола) |
 | `uart_comm.py` | Протокол `<CMD>`, `<STAT>`, `<CFG>`/`<CFGACK>`, `<GETINFO>`/`<INFO>`, відкриття порту без ресету (`dtr=False, rts=False`), fail-safe `ESP_DISCONNECTED` на реальній RPi |
 | `templates/`, `static/` | Web UI / PWA (3 вкладки, офлайн-банер, локальний QR `qrcode.js`, Service Worker `sw.js`, економний відеопотік `480×360`, кнопка `СТОП ≥ 56 px`, `seq` + `AbortController` у ручному режимі) |
 | `esp32_firmware/esp32_slave/` | Прошивка ESP32 v2.0.1 для 2× L298N (2 кГц PWM) та 4× HC-SR04 |
 | `esp32_firmware/host_test/` | Запуск справжнього скетча на ПК із симуляцією часу й датчиків |
 | `tools/` | `update_cart.sh` (оновлення Малини), `follow_sim.py` (симулятор слідування), `flash_esp32.sh`, `setup_network.sh`, `setup_sd_protect.sh` |
-| `test_system.py` | 12 наборів тестів: `python test_system.py` або лише потрібні, наприклад `python test_system.py 5 10`. Не чіпають справжню камеру, порт і налаштування |
+| `test_follow.py` | Набори 13–16: захист від перешкод, дистанція до людини, заблоковані розвороти й пошук, хибні відлуння. Окремо: `python test_follow.py` |
+| `test_system.py` | 16 наборів тестів: `python test_system.py` або лише потрібні, наприклад `python test_system.py 5 10`. Не чіпають справжню камеру, порт і налаштування |

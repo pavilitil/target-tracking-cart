@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Safety, distance and search tests of the follow controller (suites 13-15 of test_system.py).
+Safety, distance and search tests of the follow controller (suites 13-16 of test_system.py).
 They need no hardware, camera or serial port: time, sensors and detections are simulated.
 
     python test_follow.py            # all suites of this file
@@ -145,7 +145,7 @@ def test_13_obstacle_protection():
                 cmd = drive.tick(sensors, detected=seen, dist=dist, bearing=bearing, **extra)
                 check_interlock(cmd, sensors[0], sensors[1], f"random drive {run}")
                 assert max(map(abs, cmd)) <= 255
-    print("[PASS] 13/15 Obstacle protection: 34..76 cm, both sides, turns, search, sudden obstacle, lost link.")
+    print("[PASS] 13/16 Obstacle protection: 34..76 cm, both sides, turns, search, sudden obstacle, lost link.")
 
 
 class Follow(Drive):
@@ -332,7 +332,7 @@ def test_14_distance_to_the_person():
     run.step(0.6, 1.2, 58)
     assert run.eyes._width_scale > 0.95, run.eyes._width_scale
     run.close()
-    print("[PASS] 14/15 Distance: foreign echo, close person, contradiction, cut and hidden boxes, jumps, resume.")
+    print("[PASS] 14/16 Distance: foreign echo, close person, contradiction, cut and hidden boxes, jumps, resume.")
 
 
 def lose(side: int, start: float = 100.0, **changes: Any) -> Drive:
@@ -452,13 +452,62 @@ def test_15_blocked_turns_and_search():
     first = next(i for i, c in enumerate(back) if c[0] > 0)
     assert 0.25 < first * TICK < 1.2 and back[first][0] <= 41 and back[-1][0] > 150
     run.close()
-    print("[PASS] 15/15 Blocked turns, search budgets, change of direction, single frames, resume.")
+    print("[PASS] 15/16 Blocked turns, search budgets, change of direction, single frames, resume.")
+
+
+# Suite 16: the whole loop with the symptom of the test drive, and the telemetry of the decisions
+def test_16_false_echo_loop_and_diagnostics():
+    from tools.follow_sim import CART_NOW, FollowSim
+
+    # Free aisle, but D1 reads ~58 cm while the motors are powered. The old code stopped ~27 times.
+    for seed in (1, 2):
+        sim = FollowSim(CART_NOW, missed_echo=0.05, seed=seed, false_echo_cm=58.0)
+        reasons = []
+        original = sim.controller.compute_auto_command
+
+        def spy(**kw):
+            result = original(**kw)
+            reasons.append(sim.controller.status_reason)
+            return result
+
+        sim.controller.compute_auto_command = spy
+        log = sim.run(26.0, lambda t: (1.1 + max(0.0, min(t - 2.0, 14.0)) * 0.45, 0.0))
+        sim.close()
+        starts, rolling = 0, False
+        for row in log:
+            if row["speed"] > 0.05:
+                starts += not rolling
+                rolling = True
+            elif row["speed"] < 0.02:
+                rolling = False
+        assert starts <= 11, f"Jerky drive in a free aisle: {starts} starts (seed {seed})"
+        assert not any(r.startswith("TOO_CLOSE") for r in reasons)
+        assert log[-1]["distance"] < 1.6 and min(r["distance"] for r in log) > 0.95
+
+    # Asked, allowed and why: visible separately
+    drive = Drive()
+    drive.run(20, (55, 200, 150, 150), front_object=True)
+    m = drive.metrics
+    assert m["base_reason"] == "FOLLOWING (WIDTH)" and m["limits"] == ["FRONT_SLOW"]
+    assert m["asked_linear_pwm"] > 200 and m["allowed_left_pwm"] == round(m["asked_linear_pwm"] * 0.5)
+    drive.tick((30, 20, 150, 150), bearing=20.0)
+    assert {"FRONT_STOP", "REAR_STOP", "TURN_BLOCK_FRONT"} <= set(drive.metrics["limits"])
+    assert drive.metrics["allowed_left_pwm"] == drive.metrics["allowed_right_pwm"] == 0
+    drive.tick(distance_conflict=True)
+    assert "DISTANCE_CONFLICT" in drive.metrics["limits"] and drive.metrics["asked_linear_pwm"] == 0
+    # An angle counted by the clock is marked as such
+    for yaw, source in (({}, "TIMER"), (dict(visual_yaw_deg=1.0, visual_yaw_response=0.5), "VISUAL")):
+        drive = lose(1)
+        drive.run(14, detected=False, **yaw)
+        assert drive.metrics["yaw_source"] == source and "SEARCH_LOOK_RIGHT" in drive.reason
+    print("[PASS] 16/16 Free aisle with false echoes, telemetry of asked and allowed commands.")
 
 
 SUITES = {
     13: test_13_obstacle_protection,
     14: test_14_distance_to_the_person,
     15: test_15_blocked_turns_and_search,
+    16: test_16_false_echo_loop_and_diagnostics,
 }
 
 if __name__ == "__main__":

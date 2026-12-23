@@ -583,6 +583,7 @@ class RobotCartSupervisor:
                     "cfg_synced": uart_data["cfg_synced"],
                     "cfg_sync_status": uart_data["cfg_sync_status"],
                 },
+                "diag": self._drive_diag_locked(),
                 "settings": settings_snapshot,
                 "pid_gains": settings_snapshot,
                 "operators": {
@@ -599,6 +600,39 @@ class RobotCartSupervisor:
                     "target_dist_m": round(self.camera.demo_target_dist_m, 2),
                 },
             }
+
+    def _drive_diag_locked(self) -> Dict[str, object]:
+        """What the follow logic saw, wanted and was allowed to do. Read it together with `sensors`."""
+        det, pid = self._latest_det, self._pid_metrics
+        info = self.tracker.get_result_info()
+        distance = dict(det.distance_debug or {})
+        sample_time = distance.pop("sample_time", None)
+        sensor_age = self.uart.get_sensor_age_s()
+        return {
+            "monotonic_s": round(time.monotonic(), 3),
+            "frame_seq": self._frame_seq,
+            "ai_result_seq": info["result_seq"],
+            "sensor_packet_seq": self.uart.get_stat_seq(),
+            "sensor_age_s": None if sensor_age is None else round(sensor_age, 3),
+            "detection_age_s": None if sample_time is None else round(time.monotonic() - sample_time, 3),
+            "track_hits": det.track_hits,
+            "distance": {
+                **{k: round(v, 3) if isinstance(v, float) else v for k, v in distance.items()},
+                "accepted_source": det.distance_source,
+                "used_m": pid.get("fused_distance_m"),
+                "conflict": det.distance_conflict,
+                "front_object": det.front_object,
+            },
+            "decision": {
+                key: pid.get(key)
+                for key in (
+                    "base_reason", "limits", "asked_linear_pwm", "asked_angular_pwm", "allowed_left_pwm",
+                    "allowed_right_pwm", "nav_state", "look_total_deg", "yaw_source",
+                )
+            },
+            # The firmware does not send these; the commands above are not proof of motion
+            "not_available": ["esp32_applied_pwm", "esp32_blocked_side", "raw_echo_us", "wheel_speed"],
+        }
 
     def get_diagnostics(self) -> Dict[str, object]:
         uart_data = self.uart.get_telemetry()

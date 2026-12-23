@@ -1157,6 +1157,7 @@ class PersonTracker:
             "width_scale": self._width_scale,
             "us_verdict": est.us_verdict,
             "rejected": rejected,
+            "sample_time": now,
         }
 
     def _update_conflict_locked(self, est: DistanceEstimate, now: float) -> None:
@@ -1241,6 +1242,11 @@ class PersonTracker:
             return
         ratio = max(0.65, min(1.10, est.distance_m / max(0.10, est.width_raw_m)))
         self._width_scale += 0.10 * (ratio - self._width_scale)
+
+    def get_result_info(self) -> Dict[str, Any]:
+        """Number and age of the last finished inference (the picture was taken that long ago)."""
+        with self._lock:
+            return {"result_seq": self._completed_seq, "submitted_seq": self._submitted_seq}
 
     def _distance_fields_locked(self) -> Dict[str, Any]:
         return {

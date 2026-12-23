@@ -1131,6 +1131,10 @@ function formatHeaderSubtitle(data) {
       : "Ручний режим — очікування";
   }
   if (reason.includes("PASS_CORNER")) return "Авто — обхід кута";
+  if (reason.includes("SEARCH_LOOK_BLOCKED")) return "Авто — пошук: поворот заблоковано перешкодою";
+  if (reason.includes("PIVOT_BLOCKED")) return "Авто — розворот заблоковано перешкодою";
+  if (reason.includes("DISTANCE_CONFLICT")) return "Авто — датчик і камера не збігаються, стою";
+  if (reason.includes("REACQUIRE_CONFIRM")) return "Авто — оператора знайдено, перевіряю";
   if (reason.includes("SEARCH_PIVOT") || reason.includes("SEARCH_LOOK")) return "Авто — пошук оператора";
   if (reason.includes("PIVOT_TO_TARGET") || reason.includes("TURNING_TO_TARGET")) return "Авто — розворот на оператора";
   if (reason.includes("OBSTACLE_SLOWDOWN")) return "Авто — сповільнення перед перешкодою";

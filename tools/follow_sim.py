@@ -92,6 +92,7 @@ class FollowSim:
         pivot_breakaway_pwm: int = 190,
         pivot_efficiency: float = 0.6,
         max_speed_mps: float = 0.65,
+        false_echo_cm: Optional[float] = None,
     ) -> None:
         self.rnd = random.Random(seed)
         self.cfg = CartConfig(allow_simulation="always", preferred_detector="demo")
@@ -108,6 +109,9 @@ class FollowSim:
         self.pivot_breakaway = pivot_breakaway_pwm
         self.pivot_efficiency = pivot_efficiency
         self.max_speed = max_speed_mps
+        # As in the drive of 23.12.2026: with the motors powered D1 reads ~58 cm although the way is
+        # free. The cause is unknown, this only repeats the symptom.
+        self.false_echo_cm = false_echo_cm
         self.x = self.y = self.heading = 0.0
         self.v_left = self.v_right = 0.0
         self.pwm_left = self.pwm_right = 0.0
@@ -160,10 +164,14 @@ class FollowSim:
     def _ultrasonic(self, px: float, py: float) -> None:
         """Front HC-SR04 with the filtering of the ESP32 firmware."""
         forward, lateral = self._relative(px, py)
+        driven = max(abs(self.pwm_left), abs(self.pwm_right)) >= 95.0
+        false_echo = self.false_echo_cm is not None and driven and self.rnd.random() < 0.8
         in_beam = forward > 0.02 and math.degrees(math.atan2(max(0.0, abs(lateral) - 0.165), forward)) <= 7.5
         stop_cm = self.cfg.obstacle_stop_cm
-        if in_beam and self.rnd.random() >= self.missed_echo:
-            raw = max(2.0, forward * 100.0 - 12.0)
+        if false_echo or (in_beam and self.rnd.random() >= self.missed_echo):
+            raw = max(2.0, forward * 100.0 - 12.0) if in_beam else 400.0
+            if false_echo:
+                raw = min(raw, self.rnd.gauss(float(self.false_echo_cm), 3.0))
             self.misses = 0
             self.clear_echoes = self.clear_echoes + 1 if raw >= stop_cm + 7 else 0
             if raw <= stop_cm:

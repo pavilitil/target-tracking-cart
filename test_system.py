@@ -13,7 +13,8 @@ Test suites (run as a script; no hardware needed):
  10. Fail-safe behaviour with a fake ESP32: loop crash/hang, bypass in AUTO, USB replug, reboot
  11. Follow loop on the geometry of the real cart (0.14 m, +20 deg, 36 deg) with lost echoes
  12. ESP32 firmware compiled for the PC (skipped without a C++ compiler)
- 13-15. test_follow.py: obstacle protection, distance to the person, blocked turns and search
+ 13-16. test_follow.py: obstacle protection, distance to the person, blocked turns and search,
+        closed loop with false echoes and the telemetry of the decisions
 """
 
 from collections import deque
@@ -221,7 +222,7 @@ def test_1_dual_pid_fused_us_and_360_safety():
             distance_m=2.20, v_distance_mps=0.0, distance_source="GROUND"
         )
     assert l_b == 255 and r_b == 255, f"Expected the drive boost to reach 255: L={l_b}, R={r_b}"
-    print("[PASS] 1/15 PID, FUSED_US, front/rear stop, TTC, crouch, occlusion.")
+    print("[PASS] 1/16 PID, FUSED_US, front/rear stop, TTC, crouch, occlusion.")
 
 
 # Suite 2: Stepped LOOK search (with optional PASS_CORNER) -> TARGET_LOST
@@ -310,7 +311,7 @@ def test_2_corridor_pass_corner_and_search_pivot():
         sensors_cm=(200, 200, 15, 100), now=401.2
     )
     assert l_blk == 0 and r_blk == 0 and "BLOCKED_SIDE" in ctrl3.status_reason
-    print("[PASS] 2/15 PASS_CORNER -> stepped LOOK search -> TARGET_LOST.")
+    print("[PASS] 2/16 PASS_CORNER -> stepped LOOK search -> TARGET_LOST.")
 
 
 # Suite 3: Alpha-beta filter, NCNN priority, OpenMP, SLEEP_IDLE/ECO_IDLE
@@ -351,7 +352,7 @@ def test_3_alpha_beta_ncnn_and_thermal_sleep():
             assert state == "ECO_IDLE" and abs(fps - 0.8) < 0.01
         finally:
             tracker.stop()
-    print("[PASS] 3/15 OpenMP wait policy, alpha-beta filter, NCNN priority, SLEEP_IDLE/ECO_IDLE.")
+    print("[PASS] 3/16 OpenMP wait policy, alpha-beta filter, NCNN priority, SLEEP_IDLE/ECO_IDLE.")
 
 
 # Suite 4: Operator scan, operators.json, whitelist
@@ -405,7 +406,7 @@ def test_4_operator_360_reid_scanner_and_whitelist():
             assert tracker.operator_db.count() == 0
         finally:
             tracker.stop()
-    print("[PASS] 4/15 Operator scan, operators.json persistence, whitelist.")
+    print("[PASS] 4/16 Operator scan, operators.json persistence, whitelist.")
 
 
 # Suite 5: UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX
@@ -475,7 +476,7 @@ def test_5_uart_protocol_and_sensor_bypass():
     t_hw = bridge_hw.get_telemetry()
     assert t_hw["simulation"] is False and t_hw["esp_state"] == "ESP_DISCONNECTED"
     assert bridge_hw.get_sensors_tuple() == (0, 0, 0, 0)
-    print("[PASS] 5/15 UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX, ESP_DISCONNECTED.")
+    print("[PASS] 5/16 UART protocol (<CMD,L,R[,1]>), STAT, fast STOP, stale RX, ESP_DISCONNECTED.")
 
 
 # Suite 6: Settings persistence, validation, reset_to_defaults()
@@ -556,7 +557,7 @@ def test_6_settings_persistence_and_reset():
         assert cfg5.load_from_json(old_file) is True
         assert (cfg5.search_max_deg, cfg5.kp_lin, cfg5.obstacle_stop_cm) == (360.0, 1.7, 25)
         assert os.path.exists(old_file + ".v2.bak")
-    print("[PASS] 6/15 Settings validation, JSON persistence, reset_to_defaults().")
+    print("[PASS] 6/16 Settings validation, JSON persistence, reset_to_defaults().")
 
 
 # Suite 7: MANUAL front/rear clamp, bench bypass, calibration
@@ -656,7 +657,7 @@ def test_7_manual_360_clamp_bypass_and_motor_calibration():
         sup.pid.update_gains(**orig)
         sup.cfg.allow_simulation = orig_allow_sim
         sup.uart._try_connect = orig_try_connect
-    print("[PASS] 7/15 MANUAL front/rear clamp, slowdown, hysteresis, bypass, calibration.")
+    print("[PASS] 7/16 MANUAL front/rear clamp, slowdown, hysteresis, bypass, calibration.")
 
 
 # Suite 8: Flask UI, PWA manifest, REST endpoints
@@ -703,6 +704,10 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         assert "d1_front" in telem["sensors"] and "d2_rear" in telem["sensors"]
         assert "distance_confidence" in telem["vision"] and "bearing_deg" in telem["vision"]
         assert "turn_calibration" in telem
+        drive_diag = telem["diag"]
+        assert {"monotonic_s", "frame_seq", "sensor_age_s", "detection_age_s", "track_hits"} <= set(drive_diag)
+        assert "accepted_source" in drive_diag["distance"] and "limits" in drive_diag["decision"]
+        assert "esp32_applied_pwm" in drive_diag["not_available"]
 
         res = client.get("/api/logs")
         assert res.status_code == 200
@@ -798,7 +803,7 @@ def test_8_flask_web_ui_pwa_and_all_api_endpoints():
         sup.cfg.save_to_json()
         sup.stop()
         sup.uart._try_connect = orig_try_connect
-    print("[PASS] 8/15 Flask UI, PWA manifest, REST endpoints.")
+    print("[PASS] 8/16 Flask UI, PWA manifest, REST endpoints.")
 
 
 def test_9_follow_v2_geometry_steering_and_look_search():
@@ -982,7 +987,7 @@ def test_9_follow_v2_geometry_steering_and_look_search():
         f"VisualYawEstimator error >15%: got {measured_deg:.3f}°, expected {expected_deg:.3f}°"
     )
     print(
-        f"[PASS] 9/15 follow-v2 geometry, curve steering, closed-loop ({final_err:+.2f}°, {zero_crossings}x), "
+        f"[PASS] 9/16 follow-v2 geometry, curve steering, closed-loop ({final_err:+.2f}°, {zero_crossings}x), "
         f"LOOK ({max_look_deg:.0f}°), VisualYaw ({measured_deg:.2f}° vs {expected_deg:.2f}°)."
     )
 
@@ -1154,7 +1159,7 @@ def test_10_fail_safe_with_fake_esp32():
         sup.stop()
         FakeEsp32.plugged = False
         cfg.serial_port, cfg.allow_simulation = saved
-    print("[PASS] 10/15 Fail-safe: loop crash/hang, USB replug, ESP32 reboot, bypass in AUTO, flashing.")
+    print("[PASS] 10/16 Fail-safe: loop crash/hang, USB replug, ESP32 reboot, bypass in AUTO, flashing.")
 
 
 def test_11_follow_on_real_cart_geometry():
@@ -1214,7 +1219,7 @@ def test_11_follow_on_real_cart_geometry():
         )
         powered += int(l_pwm != 0 or r_pwm != 0)
     assert 0 < powered < 330, f"Stalled pivot is powered {powered / 6:.0f}% of the time"
-    print("[PASS] 11/15 Follow loop at 0.14 m / +20 deg / 36 deg: standing, walking, side step, search.")
+    print("[PASS] 11/16 Follow loop at 0.14 m / +20 deg / 36 deg: standing, walking, side step, search.")
 
 
 def test_12_esp32_firmware_on_pc() -> bool:
@@ -1226,7 +1231,7 @@ def test_12_esp32_firmware_on_pc() -> bool:
     else:
         found = shutil.which("g++") or shutil.which("clang++")
         if not found:
-            print("[SKIP] 12/15 ESP32 firmware on the PC: no g++/clang++ (sudo apt install g++).")
+            print("[SKIP] 12/16 ESP32 firmware on the PC: no g++/clang++ (sudo apt install g++).")
             return False
         compiler = [found]
     exe = os.path.join(_TEST_DIR, "fw_test.exe")
@@ -1237,7 +1242,7 @@ def test_12_esp32_firmware_on_pc() -> bool:
     )
     result = subprocess.run([exe], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, "Firmware test failed:\n" + result.stdout[-3000:]
-    print("[PASS] 12/15 ESP32 firmware on the PC: interlocks, watchdog, bypass, CFG, lost echoes.")
+    print("[PASS] 12/16 ESP32 firmware on the PC: interlocks, watchdog, bypass, CFG, lost echoes.")
     return True
 
 
