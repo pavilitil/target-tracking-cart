@@ -182,7 +182,7 @@ class Follow(Drive):
                 sensors_cm=sensors, vx=det.vx, v_box_height=det.v_box_height, now=self.now,
                 posture_state=det.posture_state, distance_m=det.distance_m, v_distance_mps=det.v_distance_mps,
                 distance_source=det.distance_source, bearing_deg=det.bearing_deg,
-                distance_conflict=det.distance_conflict, front_object=det.front_object, **kw)
+                distance_conflict=det.distance_conflict, front_object=det.front_object, track_hits=det.track_hits, **kw)
             check_interlock((left, right), d1, d2, "tracker and controller")
             self.sources.append(det.distance_source)
             out.append((left, right))
@@ -335,7 +335,131 @@ def test_14_distance_to_the_person():
     print("[PASS] 14/15 Distance: foreign echo, close person, contradiction, cut and hidden boxes, jumps, resume.")
 
 
-SUITES = {13: test_13_obstacle_protection, 14: test_14_distance_to_the_person}
+def lose(side: int, start: float = 100.0, **changes: Any) -> Drive:
+    """The person walks out of the picture to the right (+1) or left (-1)."""
+    drive = Drive(cart_config(**changes), start=start)
+    drive.run(10, bearing=5.0 * side, dist=1.05)
+    drive.run(4, bearing=15.0 * side, dist=1.05, vx=300.0 * side)
+    return drive
+
+
+def one_sided(cmds: List[Tuple[int, int]]) -> int:
+    return sum((left == 0) != (right == 0) for left, right in cmds)
+
+
+def turning(cmds: List[Tuple[int, int]], side: int) -> bool:
+    return any(left * side > 0 > right * side for left, right in cmds)
+
+
+# Suite 15: search and turns on the spot next to an obstacle, and a person who changes direction
+def test_15_blocked_turns_and_search():
+    # Log lines 1101-1119 and 1130-1187 (a table leg in front) and 1972-2029 (a rack behind): the old
+    # code pushed with one wheel side for up to 11 s. Now both stay still and the search is given up.
+    for name, sensors, esp in (("front", (17, 400, 150, 150), "OBSTACLE"), ("rear", (53, 29, 111, 61), "OBSTACLE"),
+                               ("both", (17, 24, 150, 150), "OBSTACLE"), ("ESP32 only", (40, 200, 150, 150), "OBSTACLE"),
+                               ("rear sensor broken", (200, 400, 150, 150), "SENSOR_ERR")):
+        for side in (-1, 1):
+            drive = lose(side)
+            cmds = drive.run(150, sensors, detected=False, esp_state=esp)
+            assert set(cmds) == {(0, 0)}, f"{name} {side:+d}: {sorted(set(cmds))}"
+            assert drive.reason.startswith(("TARGET_LOST", "OBSTACLE_")) and drive.metrics["nav_state"] == "DONE"
+            assert drive.metrics["look_total_deg"] == 0.0, "A blocked turn was counted as an angle"
+            # The obstacle goes away later: the cart does not start turning by itself
+            assert set(drive.run(300, detected=False, esp_state="STOP")) == {(0, 0)}, name
+
+    # The block goes away in time: a pause first, then the search goes on with both wheel sides
+    drive = lose(1)
+    drive.run(45, (30, 200, 150, 150), detected=False)
+    assert "BLOCKED" in drive.reason or "OBSTACLE" in drive.reason
+    assert set(drive.run(9, detected=False)) == {(0, 0)}, "Turned before the way was clear for a while"
+    cmds = drive.run(20, detected=False)
+    assert turning(cmds, 1) and one_sided(cmds) == 0 and max(abs(c[0]) for c in cmds[:4]) < 200
+    # ... and an obstacle in the middle of a turn stops both sides in the same tick
+    assert drive.tick((30, 200, 150, 150), detected=False) == (0, 0)
+    # Again and again blocked: no endless attempts
+    attempts = 0
+    for _ in range(12):
+        attempts += turning(drive.run(20, detected=False), 1)
+        drive.run(5, (30, 200, 150, 150), detected=False)
+    assert attempts <= 3 and drive.metrics["nav_state"] == "DONE"
+
+    # A person at the side of a blocked cart: no one-sided turn either, a normal one after the release
+    drive = Drive()
+    assert set(drive.run(60, (30, 200, 150, 150), dist=1.0, bearing=20.0)) == {(0, 0)}
+    assert "OBSTACLE_FRONT_STOP" in drive.reason and drive.metrics["base_reason"] == "PIVOT_BLOCKED_FRONT"
+    assert turning(drive.run(30, dist=1.0, bearing=20.0), 1)
+    # A curve is not a turn on the spot: something behind the cart does not stop it
+    cmds = Drive().run(30, (200, 20, 150, 150), dist=2.6, bearing=12.0, esp_state="OK")
+    assert cmds[-1][0] > cmds[-1][1] >= 0 and cmds[-1][0] > 100
+
+    # Free space, log lines 1444-1448: the search to the right starts after 0.35 s and steps with pauses
+    drive = lose(1)
+    waiting = drive.run(9, detected=False)
+    assert set(waiting[4:]) == {(0, 0)}  # The turn towards the person ramps down first
+    cmds = drive.run(60, detected=False)
+    assert turning(cmds, 1) and not turning(cmds, -1) and one_sided(cmds) == 0 and max(cmds)[0] == 255
+    assert (0, 0) in cmds[10:], "No pause between the steps"
+    # The picture stands still although the wheels are powered: stop after about a second
+    drive = lose(1)
+    cmds = drive.run(120, detected=False, visual_yaw_deg=0.0, visual_yaw_response=0.5)
+    assert sum(c != (0, 0) for c in cmds) < 45 and drive.metrics["nav_state"] == "DONE"
+    # Budgets: an endless search in a free room ends
+    drive = lose(-1)
+    cmds = drive.run(40 * 30, detected=False, visual_yaw_deg=-0.1, visual_yaw_response=0.5)
+    assert drive.reason == "TARGET_LOST" and set(cmds[-30:]) == {(0, 0)}
+    assert sum(c != (0, 0) for c in cmds) * TICK < 16.0
+
+    # Log lines 2125-2188: out to the right, back and out to the left, then one single frame
+    def feint(last_look: Optional[Tuple[float, float]]) -> Follow:
+        run = Follow(6.0)
+        run.step(1.5, 1.1, 100)
+        for bearing in (4.0, 10.0):
+            run.step(1 / 6, 1.1, 100, bearing=bearing)
+        assert turning(run.step(0.8, None, 100), 1)
+        for bearing in (4.0, -4.0, -12.0):
+            run.step(1 / 6, 1.1, 100, bearing=bearing)
+        cmds = run.step(1.4, None, 100)
+        assert turning(cmds, -1) and not turning(cmds[-20:], 1), "The new direction has to win"
+        if last_look:
+            cmds = run.step(1 / 6, last_look[0], 56, bearing=last_look[1]) + run.step(0.3, None, 56)
+            assert not moving(cmds), f"One frame made the cart drive: {cmds}"
+        return run
+
+    run = feint((2.58, -6.8))
+    cmds = run.step(1.5, None, 56)
+    assert turning(cmds, -1), f"The search did not go on after a single frame: {run.reason}"
+    # Single frames now and then do not renew the search for ever
+    powered = 0
+    for _ in range(40):
+        run.step(1 / 6, 2.6, 100, bearing=-6.8)
+        powered += sum(c != (0, 0) for c in run.step(1.2, None, 100))
+    assert powered * TICK < 20.0 and set(run.step(3.0, None, 100)) == {(0, 0)}
+    run.close()
+
+    # One frame on the other side keeps the old side, two in a row change it
+    for hits, side in ((1, -1), (2, 1)):
+        run = feint(None)
+        run.step(hits / 6.0 - 0.02, 1.1, 100, bearing=8.0)
+        cmds = run.step(2.0, None, 100)
+        assert turning(cmds, side) and not turning(cmds[8:], -side), f"{hits} hits: {cmds[::6]}"
+        run.close()
+    # Calm in the middle, then gone for a moment: there is no side to search on, wait
+    run = Follow(6.0)
+    run.step(2.0, 1.1, 100)
+    assert set(run.step(4.0, None, 100)) == {(0, 0)} and run.reason == "TARGET_LOST"
+    # The person is back: three looks, then following resumes from a ramp
+    back = run.step(2.0, 2.6, 250)
+    first = next(i for i, c in enumerate(back) if c[0] > 0)
+    assert 0.25 < first * TICK < 1.2 and back[first][0] <= 41 and back[-1][0] > 150
+    run.close()
+    print("[PASS] 15/15 Blocked turns, search budgets, change of direction, single frames, resume.")
+
+
+SUITES = {
+    13: test_13_obstacle_protection,
+    14: test_14_distance_to_the_person,
+    15: test_15_blocked_turns_and_search,
+}
 
 if __name__ == "__main__":
     for number in [int(a) for a in sys.argv[1:]] or sorted(SUITES):

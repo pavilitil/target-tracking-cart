@@ -154,6 +154,8 @@ class CartConfig:
     search_quick_start_s: float = 0.35  # Wait before the search when the target was clearly walking out of the picture
     search_max_s: float = 30.0          # Whole search including pauses and a blocked side
     search_turn_budget_s: float = 14.0  # Total turning time per LOOK search, whatever the measured angle
+    search_blocked_max_s: float = 3.0   # A search that an obstacle keeps blocked for this long is given up
+    search_blocked_max_count: int = 3   # ... and so is one that is blocked again and again
     search_pivot_max_s: float = 3.8     # Legacy compat (not persisted)
     search_pivot_pwm: int = 255         # Legacy compat (not persisted)
 

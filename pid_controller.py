@@ -113,6 +113,14 @@ class PIDController:
         return output
 
 
+# ESP32 states in which it refuses at least one direction of the wheels
+ESP_BLOCKED_STATES = ("OBSTACLE", "SENSOR_ERR", "WATCHDOG", "SIM_OBSTACLE", "ESP_DISCONNECTED", "ESP_RX_TIMEOUT")
+TURN_RELEASE_CM = 7         # Same release margin as in the ESP32 (stop + 7 cm)
+TURN_RELEASE_S = 0.35       # The way has to stay clear this long before a turn is tried again
+REACQUIRE_LOOK_HITS = 2     # Detections in a row that count as "the person is back" for the search
+REACQUIRE_DRIVE_HITS = 3    # ... and for driving forward again
+
+
 class DualPIDCartController:
     """
     Angular PID steers on the horizontal target offset (cx - frame centre); linear PID drives
@@ -167,6 +175,13 @@ class DualPIDCartController:
         self._prev_search_time: Optional[float] = None
         self._look_turn_time_s: float = 0.0   # Turning time of the whole search
         self._look_step_time_s: float = 0.0   # Turning time of the current step
+        self._search_open: bool = False       # Budgets of the last search still count
+        self._search_blocked_since: Optional[float] = None
+        self._search_blocks: int = 0
+        self._reacquire: bool = True          # The person was lost: one lucky frame is not enough to drive
+        # A turn on the spot needs both wheel directions, so one blocked side blocks all of it
+        self._turn_block: str = ""            # "" | "FRONT" | "REAR" | "ESP32"
+        self._turn_clear_since: Optional[float] = None
 
         # In-place pivot: one burst metered by the measured yaw, then a pause for a fresh frame
         self._pivot_state: str = "NONE"       # "NONE" | "TURN" | "SETTLE"
@@ -211,6 +226,12 @@ class DualPIDCartController:
         self._prev_search_time = None
         self._look_turn_time_s = 0.0
         self._look_step_time_s = 0.0
+        self._search_open = False
+        self._search_blocked_since = None
+        self._search_blocks = 0
+        self._reacquire = True
+        self._turn_block = ""
+        self._turn_clear_since = None
         self._pivot_state = "NONE"
         self._pivot_fails = 0
         self._drive_since = None
@@ -283,6 +304,36 @@ class DualPIDCartController:
         elif (now - self._center_stable_since) >= 0.5:
             self._last_exit_dir = 0  # Calmly in the middle again: the old side means nothing
             self._exit_sure = False
+
+    def _update_turn_block(self, d1_front: int, d2_rear: int, esp_state: str, now: float) -> None:
+        """
+        Remembers which side keeps the cart from turning on the spot. The ESP32 holds its stop up to
+        stop + 7 cm, so the release here is not earlier than there. Zeros from a lost link block too.
+        """
+        stop_cm = int(self.cfg.obstacle_stop_cm)
+        if d1_front <= stop_cm:
+            side = "FRONT"
+        elif d2_rear <= stop_cm:
+            side = "REAR"
+        elif esp_state in ESP_BLOCKED_STATES:
+            side = "ESP32"
+        else:
+            side = ""
+        if side:
+            self._turn_block = side
+            self._turn_clear_since = None
+        elif self._turn_block:
+            if min(d1_front, d2_rear) < stop_cm + TURN_RELEASE_CM:
+                self._turn_clear_since = None
+            elif self._turn_clear_since is None:
+                self._turn_clear_since = now
+            elif now - self._turn_clear_since >= TURN_RELEASE_S:
+                self._turn_block = ""
+
+    def _end_search(self) -> None:
+        self._nav_state = "DONE"
+        self._last_exit_dir = 0
+        self._search_blocked_since = None
 
     def _begin_look_turn(self, now: float) -> None:
         self._nav_state = "LOOK_TURN"
@@ -390,6 +441,8 @@ class DualPIDCartController:
         box_width: int = 0,
         distance_conflict: bool = False,
         front_object: bool = False,
+        track_hits: Optional[int] = None,
+        esp_state: str = "",
     ) -> Tuple[int, int, Dict[str, Any]]:
         """
         Calculates (left_pwm, right_pwm, debug_metrics) in AUTO AI mode.
@@ -397,10 +450,16 @@ class DualPIDCartController:
         distance_conflict: D1 and the camera contradict each other, do not drive towards the person.
         front_object: D1 sees something in front of the person; it slows and stops the cart as any
         obstacle, and the cart must not push harder because the distance does not shrink.
+        track_hits: detections in a row (None = unknown, taken as confirmed).
+        esp_state: last state from <STAT>, "" when there is none.
         """
         if now is None:
             now = time.monotonic()
         d1_front, d2_rear, d3_left, d4_right = sensors_cm
+        if sensor_bypass:
+            self._turn_block = ""
+        else:
+            self._update_turn_block(d1_front, d2_rear, esp_state, now)
 
         frame_center_x = self.cfg.frame_width // 2
         error_x = 0.0
@@ -425,9 +484,17 @@ class DualPIDCartController:
                 self._pivot_start = now
             self._nav_state = "NONE"
             self._look_step_accum_deg = 0.0
-            self._look_total_accum_deg = 0.0
-            self._look_turn_time_s = 0.0
             self._prev_search_time = None
+            self._search_blocked_since = None
+            hits = REACQUIRE_DRIVE_HITS if track_hits is None else int(track_hits)
+            reacquiring = self._reacquire
+            if hits >= REACQUIRE_LOOK_HITS:
+                self._search_open = False  # Really back: the next search starts with full budgets
+                self._look_total_accum_deg = 0.0
+                self._look_turn_time_s = 0.0
+                self._search_blocks = 0
+            if hits >= REACQUIRE_DRIVE_HITS:
+                self._reacquire = False
 
             offset_x = cx - frame_center_x
             vx_val = float(vx) if vx is not None else 0.0
@@ -441,7 +508,13 @@ class DualPIDCartController:
             e_deg = float(bearing_deg) if bearing_deg is not None else math.degrees(math.atan(u_norm))
             rate_deg_s = math.degrees(vx_val / (max(1.0, focal_px) * (1.0 + u_norm * u_norm)))
             e_pred_deg = e_deg + rate_deg_s * float(self.cfg.steer_lead_s)
-            self._note_exit_side(now, cx, box_width, vx_val, e_deg, rate_deg_s)
+            if hits >= REACQUIRE_LOOK_HITS:
+                self._note_exit_side(now, cx, box_width, vx_val, e_deg, rate_deg_s)
+                half_fov = 0.5 * max(20.0, min(130.0, float(self.cfg.camera_hfov_deg)))
+                if reacquiring and abs(e_deg) >= 0.3 * half_fov and e_deg * self._last_exit_dir < 0.0:
+                    # Found again on the other side: the side of the old search is out of date
+                    self._last_exit_dir = 1 if e_deg > 0.0 else -1
+                    self._exit_sure = False
             raw_angular = 0.0
 
             # Distance: meter-based proportional-derivative controller with deadband & deadzone linearization
@@ -575,6 +648,9 @@ class DualPIDCartController:
             if raw_linear > 0.0 and distance_conflict:
                 raw_linear = 0.0
                 self.status_reason = f"DISTANCE_CONFLICT_HOLD ({d1_front}cm)"
+            if raw_linear > 0.0 and self._reacquire:
+                raw_linear = 0.0
+                self.status_reason = f"REACQUIRE_CONFIRM ({hits})"
             if raw_linear <= 0.0:
                 self._drive_since = None
                 self._drive_boost = 0.0
@@ -609,13 +685,24 @@ class DualPIDCartController:
                 else:
                     max_curve_ang = float(self.cfg.k_curve) * raw_linear
                     raw_angular = max(-max_curve_ang, min(max_curve_ang, kp_deg * e_eff_deg))
+            elif raw_linear == 0.0 and self._reacquire and hits < REACQUIRE_LOOK_HITS:
+                raw_angular = 0.0  # Wait for the second look before turning towards a single detection
+                if self._pivot_state == "TURN":
+                    self._pivot_state = "NONE"
             elif raw_linear == 0.0:
                 # A person cut off by the edge of the picture has no distance, and the visible half
                 # makes the bearing look smaller: turn earlier instead of waiting there for good
                 threshold_deg = float(self.cfg.pivot_threshold_deg) * (0.6 if dist_unknown else 1.0)
-                raw_angular = self._pivot_command(
-                    e_pred_deg, now, visual_yaw_deg, visual_yaw_response, threshold_deg
-                )
+                if self._turn_block:
+                    raw_angular = 0.0
+                    if self._pivot_state == "TURN":
+                        self._pivot_state = "NONE"
+                    if abs(e_pred_deg) > threshold_deg:
+                        self.status_reason = f"PIVOT_BLOCKED_{self._turn_block}"
+                else:
+                    raw_angular = self._pivot_command(
+                        e_pred_deg, now, visual_yaw_deg, visual_yaw_response, threshold_deg
+                    )
             else:
                 raw_angular = 0.0
                 self._pivot_state = "NONE"
@@ -650,6 +737,8 @@ class DualPIDCartController:
                 self.status_reason = f"OCCLUSION_HOLD ({lost_elapsed:.2f}s)"
             elif self._last_exit_dir != 0 and self._nav_state != "DONE":
                 self._occlusion_active = False
+                self._reacquire = True
+                self._center_stable_since = None  # Time without the person is not "calm in the middle"
                 self.steering_pid.reset()
                 self.speed_pid.reset()
                 turn_dir = self._last_exit_dir  # -1 = left, +1 = right
@@ -659,10 +748,13 @@ class DualPIDCartController:
                 self._prev_search_time = now
 
                 if self._nav_state == "NONE":
-                    self._search_start = now
+                    if not self._search_open:
+                        self._search_open = True
+                        self._search_start = now
+                        self._look_total_accum_deg = 0.0
+                        self._look_turn_time_s = 0.0
+                        self._search_blocks = 0
                     self._look_step_accum_deg = 0.0
-                    self._look_total_accum_deg = 0.0
-                    self._look_turn_time_s = 0.0
                     if (
                         self.cfg.corner_search_enabled
                         and (not sensor_bypass)
@@ -691,15 +783,34 @@ class DualPIDCartController:
 
                 if (now - self._search_start) >= float(self.cfg.search_max_s):
                     # Also ends a search that stands blocked: it must not start turning minutes later
-                    self._nav_state = "DONE"
-                    self._last_exit_dir = 0
+                    self._end_search()
 
                 if self._nav_state == "LOOK_TURN":
-                    if (not sensor_bypass) and min(d3_left, d4_right) < 20:
+                    side_blocked = (not sensor_bypass) and min(d3_left, d4_right) < 20
+                    if side_blocked or self._turn_block:
+                        # Nothing turns, so neither the angle nor the turning time grows
                         raw_linear = 0.0
                         raw_angular = 0.0
-                        self.status_reason = f"SEARCH_LOOK_BLOCKED_SIDE ({min(d3_left, d4_right)}cm)"
+                        self._smooth_linear = 0.0
+                        self._smooth_angular = 0.0
+                        if self._search_blocked_since is None:
+                            self._search_blocked_since = now
+                            self._search_blocks += 1
+                        self.status_reason = (
+                            f"SEARCH_LOOK_BLOCKED_SIDE ({min(d3_left, d4_right)}cm)"
+                            if side_blocked
+                            else f"SEARCH_LOOK_BLOCKED_{self._turn_block}"
+                        )
+                        if (
+                            now - self._search_blocked_since >= float(self.cfg.search_blocked_max_s)
+                            or self._search_blocks > int(self.cfg.search_blocked_max_count)
+                        ):
+                            self._end_search()
+                            self.status_reason = "TARGET_LOST"
                     else:
+                        if self._search_blocked_since is not None:
+                            self._search_blocked_since = None
+                            self._begin_look_turn(now)
                         yaw_measured = visual_yaw_deg is not None and visual_yaw_response >= 0.12
                         if yaw_measured:
                             dyaw = abs(float(visual_yaw_deg))
@@ -721,8 +832,7 @@ class DualPIDCartController:
                             or self._look_turn_time_s >= float(self.cfg.search_turn_budget_s)
                             or stalled
                         ):
-                            self._nav_state = "DONE"
-                            self._last_exit_dir = 0
+                            self._end_search()
                             raw_linear = 0.0
                             raw_angular = 0.0
                             self.status_reason = "TARGET_LOST"
@@ -755,6 +865,8 @@ class DualPIDCartController:
                     self.status_reason = "TARGET_LOST"
             else:
                 self._occlusion_active = False
+                self._reacquire = True
+                self._center_stable_since = None
                 self._hold_linear = 0.0
                 self._hold_angular = 0.0
                 raw_linear = 0.0
@@ -763,6 +875,8 @@ class DualPIDCartController:
                 self.speed_pid.reset()
                 self._prev_search_time = None
                 self.status_reason = "TARGET_LOST"
+
+        base_reason = self.status_reason
 
         # Ultrasonic obstacle limits (skipped when bench sensor_bypass is active)
         if not sensor_bypass:
@@ -818,6 +932,14 @@ class DualPIDCartController:
             left_f *= scale
             right_f *= scale
 
+        # One wheel side of a turn on the spot is forbidden: the other one alone would only drag the
+        # cart sideways and grind the motors, so both stay still. A curve that is just starting may
+        # have opposite signs for a moment; there the forbidden side alone is cut below.
+        if self._turn_block and raw_linear == 0.0 and left_f * right_f < 0.0:
+            left_f = right_f = 0.0
+            self._smooth_angular = 0.0
+            self._smooth_linear = 0.0
+
         left_pwm = int(round(left_f))
         right_pwm = int(round(right_f))
 
@@ -856,6 +978,7 @@ class DualPIDCartController:
             "distance_source": distance_source,
             "fused_distance_m": fused_dist_m,
             "nav_state": self._nav_state,
+            "base_reason": base_reason,
             "look_total_deg": round(self._look_total_accum_deg, 1),
         }
         return left_pwm, right_pwm, metrics

@@ -715,6 +715,7 @@ class RobotCartSupervisor:
         # Sensors: (D1 Front, D2 Rear, D3 Left, D4 Right)
         sensors_cm = self.uart.get_sensors_tuple()
         d1_front, d2_rear, _, _ = sensors_cm
+        esp_state = str(self.uart.get_telemetry()["esp_state"])
         bypass = self.uart.is_sensor_bypass()
         if bypass:
             with self._lock:
@@ -807,6 +808,8 @@ class RobotCartSupervisor:
                         bearing_deg=det.bearing_deg,
                         distance_conflict=det.distance_conflict,
                         front_object=det.front_object,
+                        track_hits=det.track_hits,
+                        esp_state=esp_state,
                         visual_yaw_deg=vis_yaw_deg,
                         visual_yaw_response=vis_yaw_resp,
                     )

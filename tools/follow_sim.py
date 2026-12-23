@@ -241,6 +241,8 @@ class FollowSim:
                     bearing_deg=det.bearing_deg,
                     distance_conflict=det.distance_conflict,
                     front_object=det.front_object,
+                    track_hits=det.track_hits,
+                    esp_state="OBSTACLE" if self.latched else "OK",
                     visual_yaw_deg=yaw if need_yaw else None,
                     visual_yaw_response=0.5 if need_yaw else 0.0,
                 )
