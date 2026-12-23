@@ -25,7 +25,7 @@ _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.environ.get("CART_SETTINGS_FILE", "settings.json")
 OPERATORS_FILE = os.environ.get("CART_OPERATORS_FILE", "operators.json")
 
-SETTINGS_VERSION = 2
+SETTINGS_VERSION = 3
 # Version 2 (follow-v2 safety fixes): values tuned for 100% PWM are replaced once by the defaults of
 # this file. Camera, Re-ID, wheel balance, following distance and the calibrated turn_min_pwm stay.
 SETTINGS_RESET_IN_V2 = (
@@ -44,6 +44,8 @@ SETTINGS_RESET_IN_V2 = (
     "pivot_threshold_deg",
     "corner_search_enabled",
 )
+# Version 3: the search for a lost operator looks around the full circle instead of 90 deg.
+SETTINGS_RESETS = {2: SETTINGS_RESET_IN_V2, 3: ("search_max_deg",)}
 
 
 @dataclass
@@ -147,9 +149,11 @@ class CartConfig:
     corner_pass_pwm: int = 200          # Forward PWM while passing wall corner (4WD load)
     search_step_deg: float = 20.0       # Angular step per LOOK turn pulse (deg)
     search_pause_s: float = 0.35        # Pause duration between LOOK steps for clean camera frame (s)
-    search_max_deg: float = 90.0        # Total max yaw sweep before stopping with TARGET_LOST (deg)
+    search_max_deg: float = 360.0       # Total max yaw sweep before stopping with TARGET_LOST (deg)
     search_turn_rate_deg_s: float = 35.0  # Time-based yaw fallback when phaseCorrelate response is low
-    search_turn_budget_s: float = 5.0   # Total turning time per LOOK search, whatever the measured angle
+    search_quick_start_s: float = 0.35  # Wait before the search when the target was clearly walking out of the picture
+    search_max_s: float = 30.0          # Whole search including pauses and a blocked side
+    search_turn_budget_s: float = 14.0  # Total turning time per LOOK search, whatever the measured angle
     search_pivot_max_s: float = 3.8     # Legacy compat (not persisted)
     search_pivot_pwm: int = 255         # Legacy compat (not persisted)
 
@@ -195,7 +199,7 @@ class CartConfig:
         "corner_pass_pwm": (45, 255),
         "search_step_deg": (5.0, 45.0),
         "search_pause_s": (0.10, 1.50),
-        "search_max_deg": (20.0, 180.0),
+        "search_max_deg": (20.0, 360.0),
         "search_turn_rate_deg_s": (10.0, 120.0),
         # Group 3: Motors, Speed, Distance & Camera
         "camera_height_m": (0.05, 1.50),
@@ -329,7 +333,8 @@ class CartConfig:
         migrate = version < SETTINGS_VERSION
         if migrate:
             defaults = type(self).default_settings_dict()
-            changed = {k: defaults[k] for k in SETTINGS_RESET_IN_V2 if data.get(k) != defaults[k]}
+            reset = [k for v, keys in SETTINGS_RESETS.items() if v > version for k in keys]
+            changed = {k: defaults[k] for k in reset if data.get(k) != defaults[k]}
             for key, value in changed.items():
                 logger.warning("Settings v%d -> v%d: %s %r -> %r", version, SETTINGS_VERSION, key, data.get(key), value)
             try:

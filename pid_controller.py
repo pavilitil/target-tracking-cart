@@ -157,7 +157,9 @@ class DualPIDCartController:
 
         # Search state (optional PASS_CORNER -> stepped LOOK_TURN / LOOK_PAUSE)
         self._last_exit_dir: int = 0          # -1 (left), +1 (right), 0 (none)
+        self._exit_sure: bool = False         # The target was on its way out of the picture: search at once
         self._center_stable_since: Optional[float] = None
+        self._search_start: float = 0.0
         self._nav_state: str = "NONE"         # "NONE" | "PASS_CORNER" | "LOOK_TURN" | "LOOK_PAUSE" | "DONE"
         self._nav_phase_start: float = 0.0
         self._look_step_accum_deg: float = 0.0
@@ -199,7 +201,9 @@ class DualPIDCartController:
         self._prev_dist_time = None
         self._filtered_dist_rate = 0.0
         self._last_exit_dir = 0
+        self._exit_sure = False
         self._center_stable_since = None
+        self._search_start = 0.0
         self._nav_state = "NONE"
         self._nav_phase_start = 0.0
         self._look_step_accum_deg = 0.0
@@ -246,6 +250,39 @@ class DualPIDCartController:
         if abs(diff) <= step:
             return target
         return current + step if diff > 0 else current - step
+
+    def _note_exit_side(
+        self, now: float, cx: int, box_width: int, vx: float, bearing_deg: float, rate_deg_s: float
+    ) -> None:
+        """
+        Remembers where to look if the target disappears right now. With a 36 deg lens a quick side
+        step is seen only 2-4 times, often never at the edge, so the last motion decides, not only
+        the edge. The newest motion always wins over an older one (a feint to the other side).
+        """
+        width = float(self.cfg.frame_width)
+        half_box = 0.5 * float(max(0, box_width))
+        half_fov = 0.5 * max(20.0, min(130.0, float(self.cfg.camera_hfov_deg)))
+        ahead_deg = bearing_deg + rate_deg_s * 0.7
+        side, sure = 0, False
+        if (cx <= 60 or cx - half_box <= 6) and vx < -20.0:
+            side, sure = -1, True
+        elif (cx >= width - 60 or cx + half_box >= width - 6) and vx > 20.0:
+            side, sure = 1, True
+        elif abs(rate_deg_s) >= 6.0 and abs(ahead_deg) >= 0.6 * half_fov and ahead_deg * rate_deg_s > 0.0:
+            side, sure = (1 if ahead_deg > 0.0 else -1), True
+        elif abs(rate_deg_s) >= 3.0 and abs(ahead_deg) >= 0.3 * half_fov and ahead_deg * rate_deg_s > 0.0:
+            side = 1 if ahead_deg > 0.0 else -1
+        # No motion, no side: someone who stands still and drops out for a second is still there
+
+        if side != 0:
+            self._last_exit_dir = side
+            self._exit_sure = sure
+            self._center_stable_since = None
+        elif self._center_stable_since is None:
+            self._center_stable_since = now
+        elif (now - self._center_stable_since) >= 0.5:
+            self._last_exit_dir = 0  # Calmly in the middle again: the old side means nothing
+            self._exit_sure = False
 
     def _begin_look_turn(self, now: float) -> None:
         self._nav_state = "LOOK_TURN"
@@ -386,27 +423,8 @@ class DualPIDCartController:
             self._look_turn_time_s = 0.0
             self._prev_search_time = None
 
-            # Remember the side the target leaves on: its box touches that edge AND moves outward.
-            # (Waiting for the box centre to reach the edge misses anyone who walks off quickly.)
             offset_x = cx - frame_center_x
             vx_val = float(vx) if vx is not None else 0.0
-            half_box = 0.5 * float(max(0, box_width))
-            if (cx <= 60 or cx - half_box <= 6) and vx_val < -20.0:
-                self._last_exit_dir = -1
-                self._center_stable_since = None
-            elif (
-                cx >= (self.cfg.frame_width - 60) or cx + half_box >= self.cfg.frame_width - 6
-            ) and vx_val > 20.0:
-                self._last_exit_dir = 1
-                self._center_stable_since = None
-            elif abs(offset_x) <= 100:
-                # Target stably back in center -> clear stale exit direction after 0.5 s
-                if self._center_stable_since is None:
-                    self._center_stable_since = now
-                elif (now - self._center_stable_since) >= 0.5:
-                    self._last_exit_dir = 0
-            else:
-                self._center_stable_since = None
 
             # Predicted bearing angle (deg) and rate from camera geometry
             error_x = float(offset_x)
@@ -417,6 +435,7 @@ class DualPIDCartController:
             e_deg = float(bearing_deg) if bearing_deg is not None else math.degrees(math.atan(u_norm))
             rate_deg_s = math.degrees(vx_val / (max(1.0, focal_px) * (1.0 + u_norm * u_norm)))
             e_pred_deg = e_deg + rate_deg_s * float(self.cfg.steer_lead_s)
+            self._note_exit_side(now, cx, box_width, vx_val, e_deg, rate_deg_s)
             raw_angular = 0.0
 
             # Distance: meter-based proportional-derivative controller with deadband & deadzone linearization
@@ -599,7 +618,10 @@ class DualPIDCartController:
                 if self._last_seen_time is not None
                 else float("inf")
             )
-            if lost_elapsed < self.cfg.target_lost_timeout_s:
+            calm_s = float(self.cfg.target_lost_timeout_s)
+            if self._exit_sure and self._last_exit_dir != 0:
+                calm_s = min(calm_s, float(self.cfg.search_quick_start_s))
+            if lost_elapsed < calm_s:
                 # Calm loss window: linear smoothly ramps down to 0, steering stays stationary
                 self._occlusion_active = True
                 tau = max(0.05, float(self.cfg.occlusion_decay_tau_s))
@@ -619,6 +641,7 @@ class DualPIDCartController:
                 self._prev_search_time = now
 
                 if self._nav_state == "NONE":
+                    self._search_start = now
                     self._look_step_accum_deg = 0.0
                     self._look_total_accum_deg = 0.0
                     self._look_turn_time_s = 0.0
@@ -647,6 +670,11 @@ class DualPIDCartController:
                         raw_linear = float(self.cfg.corner_pass_pwm)
                         raw_angular = (-turn_dir * 16.0) if side_cm < self.cfg.corner_wall_cm else 0.0
                         self.status_reason = f"PASS_CORNER_{dir_label} ({side_cm}cm)"
+
+                if (now - self._search_start) >= float(self.cfg.search_max_s):
+                    # Also ends a search that stands blocked: it must not start turning minutes later
+                    self._nav_state = "DONE"
+                    self._last_exit_dir = 0
 
                 if self._nav_state == "LOOK_TURN":
                     if (not sensor_bypass) and min(d3_left, d4_right) < 20:

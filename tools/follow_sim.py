@@ -38,6 +38,41 @@ SCENARIOS: Dict[str, Tuple[float, Path]] = {
 }
 
 
+def _ramp01(t: float, start: float, duration: float) -> float:
+    return max(0.0, min(1.0, (t - start) / duration))
+
+
+def _around(t: float, speed: float) -> Tuple[float, float]:
+    """Walks out to the side and stops behind the cart."""
+    angle = math.radians(160.0) * _ramp01(t, 1.5, 3.4 / speed)
+    return 1.3 * math.cos(angle), -1.3 * math.sin(angle)
+
+
+# Ways to get lost: speed in m/s -> path. The sign of y is mirrored by search_success().
+LOST_PATHS: Dict[str, Callable[[float], Path]] = {
+    "quick": lambda speed: lambda t: (1.3, -1.8 * _ramp01(t, 1.5, 1.8 / speed)),
+    "feint": lambda speed: lambda t: (1.3, 0.25 * _ramp01(t, 1.2, 0.35) - 2.0 * _ramp01(t, 1.7, 2.0 / speed)),
+    "around": lambda speed: lambda t: _around(t, speed),
+}
+
+
+def search_success(name: str, settings: Optional[Dict[str, object]] = None, runs: int = 12) -> Tuple[int, int]:
+    """How many times the cart faces the person again (within 13 deg) at the end of 26 s."""
+    found = total = 0
+    for speed in (1.2, 1.6, 2.0):
+        for seed in range(runs):
+            path = LOST_PATHS[name](speed)
+            mirror = 1.0 if seed % 2 else -1.0
+            sim = FollowSim(settings, missed_echo=0.05, seed=seed)
+            try:
+                log = sim.run(26.0, lambda t: (path(t)[0], mirror * path(t)[1]))
+            finally:
+                sim.close()
+            total += 1
+            found += int(abs(log[-1]["bearing"]) < 13.0)
+    return found, total
+
+
 def _body_width(fr: float) -> float:
     for (a, wa), (b, wb) in zip(BODY, BODY[1:]):
         if a <= fr <= b:
@@ -80,6 +115,7 @@ class FollowSim:
         self.misses = 0
         self.clear_echoes = 0
         self.latched = False
+        self.blind = (0.0, 0.0)  # The detector sees nobody from .. to (s)
 
     def close(self) -> None:
         shutil.rmtree(self._dir, ignore_errors=True)
@@ -176,7 +212,8 @@ class FollowSim:
                 self.tracker._us_history.append(stat)
             if t >= ai_t:
                 ai_t += 1.0 / 12.0
-                pending.append((t + 0.105, t, self._bbox(px, py)))
+                box = None if self.blind[0] <= t < self.blind[1] else self._bbox(px, py)
+                pending.append((t + 0.105, t, box))
             if t >= control_t:
                 control_t += 1.0 / 30.0
                 now = 100.0 + t
@@ -281,3 +318,5 @@ if __name__ == "__main__":
                 result = simulate(scenario, camera, missed_echo=missed, seed=3)
                 values = "  ".join(f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in result.items())
                 print(f"{name:8s} {scenario:6s} lost echoes {missed:4.0%}  {values}")
+        for lost in LOST_PATHS:
+            print(f"{name:8s} {lost:6s} found again: %d of %d" % search_success(lost, camera, runs=8))

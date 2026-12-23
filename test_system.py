@@ -546,6 +546,14 @@ def test_6_settings_persistence_and_reset():
         cfg4 = CartConfig()
         cfg4.load_from_json(old_file)
         assert cfg4.obstacle_stop_cm == 25
+        # Version 2 -> 3 only widens the search to the full circle, everything else stays
+        v2 = {**cfg4.settings_dict(), "settings_version": 2, "search_max_deg": 90.0, "kp_lin": 1.7}
+        with open(old_file, "w", encoding="utf-8") as fh:
+            json.dump(v2, fh)
+        cfg5 = CartConfig()
+        assert cfg5.load_from_json(old_file) is True
+        assert (cfg5.search_max_deg, cfg5.kp_lin, cfg5.obstacle_stop_cm) == (360.0, 1.7, 25)
+        assert os.path.exists(old_file + ".v2.bak")
     print("[PASS] 6/12 Settings validation, JSON persistence, reset_to_defaults().")
 
 
@@ -1148,7 +1156,7 @@ def test_10_fail_safe_with_fake_esp32():
 
 
 def test_11_follow_on_real_cart_geometry():
-    from tools.follow_sim import CART_LEVEL, CART_NOW, simulate
+    from tools.follow_sim import CART_LEVEL, CART_NOW, FollowSim, LOST_PATHS, search_success, simulate
 
     for camera in (CART_NOW, CART_LEVEL):
         for missed in (0.05, 0.30):
@@ -1164,6 +1172,31 @@ def test_11_follow_on_real_cart_geometry():
                 assert r["reversals"] <= 1 and abs(r["end_bearing"]) < 13, f"Oscillates after a side step ({case}): {r}"
         r = simulate("leave", camera, seed=3)
         assert abs(r["end_bearing"]) < 13 and r["end_distance"] < 1.6, f"Person who walked out was not found: {r}"
+    # Lost operator: a quick exit, a feint to the other side and a walk around the cart
+    for name in LOST_PATHS:
+        found, total = search_success(name, CART_NOW, runs=4)
+        assert found == total, f"Lost person ({name}) found only {found} of {total} times"
+    # The detector loses someone who stands still, slightly off centre: wait, do not spin next to them
+    for offset in (-0.10, 0.0, 0.10):
+        sim = FollowSim(CART_NOW, seed=4)
+        sim.blind = (4.0, 9.0)
+        log = sim.run(12.0, lambda t: (1.1, offset))
+        sim.close()
+        turned = sum(abs(row["yaw_rate"]) * 0.01 for row in log)
+        assert turned < 15.0, f"Cart spins ({turned:.0f} deg) although the person stood still at {offset} m"
+    # A search that is blocked at the side ends for good, it does not start turning minutes later
+    ctrl = DualPIDCartController(CartConfig(corner_search_enabled=False))
+    ctrl.compute_auto_command(
+        detected=True, cx=610, cy=240, box_height=280, sensors_cm=(200, 200, 150, 150), vx=150.0,
+        v_box_height=0.0, now=3000.0, distance_m=1.3, bearing_deg=16.0, distance_source="GROUND",
+    )
+    for step in range(1, 1200):
+        side = 15 if step < 1000 else 150
+        l_pwm, r_pwm, _ = ctrl.compute_auto_command(
+            detected=False, cx=0, cy=0, box_height=0, sensors_cm=(200, 200, side, 150), now=3000.0 + step / 30.0,
+        )
+        assert l_pwm == 0 and r_pwm == 0, f"Turned at {step / 30.0:.1f} s of a blocked search"
+    assert ctrl.status_reason == "TARGET_LOST"
     # Lighter and heavier turning than assumed
     for breakaway, efficiency in ((140, 0.9), (235, 0.4)):
         r = simulate("side", CART_NOW, seed=5, pivot_breakaway_pwm=breakaway, pivot_efficiency=efficiency)
