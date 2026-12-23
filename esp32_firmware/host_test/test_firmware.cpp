@@ -41,4 +41,10 @@ int main(){
   rxq+="<CFG,35,42,38,6,39,45,400>\n"; run(100); CHECK(txq.find("<CFGACK,35,42,38,6.0,39.0,45.0,400>")!=std::string::npos,"CFG accepted");
   // approach at 0.65 m/s: where does the output reach 0?
   for(double p:{0.0,0.1,0.3}){ double worst=99; for(int k=0;k<60;k++){ pmiss=0; dist[0]=150; cmd(200,200,1000); pmiss=p; double d=150; int g=0; while(d>0&&(fwdL()>0||d>35)){ rxq+="<CMD,200,200>\n"; for(int i=0;i<4;i++){run(5); d-=0.325; dist[0]=d>2?d:2;} if(++g>400)break;} worst=min(worst,d);} printf("     approach 0.65 m/s, miss %.0f%%: motors off with >= %.1f cm left (worst of 60)\n",p*100,worst); CHECK(worst>(p>0.2?0:12),"stop margin"); }
+  // thresholds: 34 and 35 cm block, 36 cm drives when nothing was latched before, a latched stop needs 42 cm
+  pmiss=0; dist[0]=dist[1]=150; for(int cm: {34,35}){ dist[0]=150; cmd(200,200,1200); dist[0]=cm+0.5; cmd(200,200,600); CHECK(fwdL()==0&&fwdR()==0,"front %d cm blocks",cm); }
+  dist[0]=36.5; cmd(200,200,1200); CHECK(fwdL()==0,"36 cm does not release a latched stop"); dist[0]=150; cmd(200,200,1200); dist[0]=36.5; cmd(200,200,1200); CHECK(fwdL()==200,"36 cm from the free side drives %d",fwdL());
+  // turning on the spot: one blocked side stops one direction, both blocked sides stop both wheels
+  dist[0]=30; dist[1]=150; for(int s: {1,-1}){ cmd(200*s,-200*s,800); CHECK(fwdL()<=0&&fwdR()<=0,"turn %d, front blocked: %d/%d",s,fwdL(),fwdR()); }
+  dist[1]=30; for(int s: {1,-1}){ cmd(200*s,-200*s,800); CHECK(fwdL()==0&&fwdR()==0,"turn %d, both blocked: %d/%d",s,fwdL(),fwdR()); }
   printf(bad?"FIRMWARE: %d FAILED\n":"FIRMWARE: all passed\n",bad); return bad; }
