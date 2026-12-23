@@ -201,7 +201,7 @@ sudo ./tools/setup_sd_protect.sh
 | `app.py` | Цикл керування (30 FPS), Flask-сервер (`:5000`), REST API (`/api/network`, `/api/video_mode`, `/api/calibrate_turn/*`, `/api/esp32/flash`, `/api/system/poweroff`), PWA-маніфест і `/sw.js` |
 | `config.py` | 38 персистентних параметрів (`settings.json`, одноразова міграція старих файлів із резервною копією), валідація (включно з `obstacle_stop_cm >= 10`, `camera_hfov_deg` `25..120°`), `allow_simulation="auto"` |
 | `vision_tracker.py` | `Picamera2`/OpenCV/`DEMO_SIMULATOR`, `YOLOv8n-NCNN`, геометрична оцінка дистанції (`US+GROUND → US → GROUND → BBOX_FULL → WIDTH → HOLD → UNKNOWN`), `VisualYawEstimator` (`phaseCorrelate`), HSV Re-ID (`operators.json`), контроль CPU |
-| `pid_controller.py` | Пропорційний регулятор швидкості в метрах (`kp_lin`/`kd_lin`, лінеаризація мертвої зони), пропорційне кермо по куту цілі (`steer_kp_deg`, `steer_lead_s`, кривизна `k_curve` без реверсу внутрішнього борту), покроковий пошук `LOOK` (≤ 90°) |
+| `pid_controller.py` | Пропорційний регулятор швидкості в метрах (`kp_lin`/`kd_lin`, лінеаризація мертвої зони), пропорційне кермо по куту цілі (`steer_kp_deg`, `steer_lead_s`, кривизна `k_curve` без реверсу внутрішнього борту), покроковий пошук `LOOK` (до повного кола) |
 | `uart_comm.py` | Протокол `<CMD>`, `<STAT>`, `<CFG>`/`<CFGACK>`, `<GETINFO>`/`<INFO>`, відкриття порту без ресету (`dtr=False, rts=False`), fail-safe `ESP_DISCONNECTED` на реальній RPi |
 | `templates/`, `static/` | Web UI / PWA (3 вкладки, офлайн-банер, локальний QR `qrcode.js`, Service Worker `sw.js`, економний відеопотік `480×360`, кнопка `СТОП ≥ 56 px`, `seq` + `AbortController` у ручному режимі) |
 | `esp32_firmware/esp32_slave/` | Прошивка ESP32 v2.0.1 для 2× L298N (2 кГц PWM) та 4× HC-SR04 |
